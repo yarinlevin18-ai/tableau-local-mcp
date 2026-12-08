@@ -1,0 +1,86 @@
+"""Validate a workbook against Tableau's published workbook schema (schema/twb_2026.3.0.xsd).
+
+Source: https://github.com/tableau/tableau-document-schemas (Apache-2.0, (c) Salesforce).
+Tableau-authored files carry feature-flag markers in element/attribute names
+(`_.fcp.<Flag>.true...<name>`) and `user:` extension attributes; Tableau resolves/ignores those
+before validating, so we do the same.
+"""
+from __future__ import annotations
+
+import os
+import re
+from typing import Optional
+
+from lxml import etree
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+XSD_PATH = os.path.join(_HERE, "schema", "twb_2026.3.0.xsd")
+_FCP = re.compile(r"^_\.fcp\.[^.]+\.(true|false)\.\.\.")
+_USER_NS = "{http://www.tableausoftware.com/xml/user}"
+_schema: Optional[etree.XMLSchema] = None
+
+
+def _get_schema() -> Optional[etree.XMLSchema]:
+    global _schema
+    if _schema is None and os.path.exists(XSD_PATH):
+        _schema = etree.XMLSchema(etree.parse(XSD_PATH))
+    return _schema
+
+
+def normalize(root: etree._Element) -> etree._Element:
+    """Return a normalised COPY of the tree, ready for schema validation."""
+    root = etree.fromstring(etree.tostring(root))
+    drop = []
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        m = _FCP.match(el.tag)
+        if m:
+            if m.group(1) == "false":
+                drop.append(el)
+                continue
+            el.tag = el.tag[m.end():]
+        for a in list(el.attrib):
+            if a.startswith(_USER_NS):
+                del el.attrib[a]
+                continue
+            m = _FCP.match(a)
+            if m:
+                v = el.attrib.pop(a)
+                if m.group(1) == "true":
+                    el.set(a[m.end():], v)
+    for el in drop:
+        if el.getparent() is not None:
+            el.getparent().remove(el)
+    return root
+
+
+def _owner(el: etree._Element) -> str:
+    """Name of the worksheet/dashboard an element sits in (for readable messages)."""
+    while el is not None:
+        if el.tag in ("worksheet", "dashboard", "datasource") and el.get("name"):
+            return f"{el.tag} '{el.get('name')}'"
+        el = el.getparent()
+    return "workbook"
+
+
+def schema_errors(root: etree._Element) -> list[str]:
+    """Schema violations in `root`, each prefixed with the sheet it is in. [] if valid or if the
+    XSD is not installed."""
+    sch = _get_schema()
+    if sch is None:
+        return []
+    doc = normalize(root)
+    sch.validate(doc)
+    out = []
+    for e in sch.error_log:
+        out.append(f"[{_owner(_node_at(doc, e.line))}] {e.message}")
+    return out
+
+
+def _node_at(doc: etree._Element, line: int) -> Optional[etree._Element]:
+    best = None
+    for el in doc.iter():
+        if isinstance(el.tag, str) and el.sourceline and el.sourceline <= line:
+            best = el
+    return best

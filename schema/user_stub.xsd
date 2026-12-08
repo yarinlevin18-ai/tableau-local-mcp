@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Stub for Tableau's "user" namespace, which twb_*.xsd imports without a schemaLocation.
+     Accepts any attribute in a foreign namespace (e.g. user:op, user:auto-column). -->
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://www.tableausoftware.com/xml/user"
+           xmlns:user="http://www.tableausoftware.com/xml/user" elementFormDefault="qualified">
+  <xs:attributeGroup name="UserAttributes-AG">
+    <xs:anyAttribute namespace="##other" processContents="skip"/>
+  </xs:attributeGroup>
+</xs:schema>

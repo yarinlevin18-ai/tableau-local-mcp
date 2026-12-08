@@ -70,6 +70,9 @@ from tableauhyperapi import HyperProcess, Telemetry, Connection, TableName, SqlT
 
 mcp = FastMCP("tableau_local_mcp")
 
+import wb_guard  # stale-file protection, mark classes, pre-save validation
+import tableau_verify  # open in Tableau Desktop + read its load log
+
 # =============================================================================
 # Input Models (Pydantic v2)
 # =============================================================================
@@ -195,6 +198,11 @@ class SaveWorkbookInput(BaseModel):
         description="Optional output path. If omitted, overwrites the original (after creating a backup).",
     )
     create_backup: bool = Field(default=True, description="Whether to create a .bak backup before overwriting")
+    force: bool = Field(
+        default=False,
+        description="Save even if the file changed on disk since it was loaded, or if pre-save checks "
+                    "found problems Tableau would reject. Off by default.",
+    )
 
     @field_validator("filepath")
     @classmethod
@@ -574,12 +582,17 @@ def _parse_workbook(filepath: str) -> etree._ElementTree:
     """Parse a TWB file, using cache if available."""
     filepath = os.path.expanduser(filepath)
     if filepath in _workbook_cache:
-        return _workbook_cache[filepath]
+        # Raises WorkbookConflictError if the file changed on disk while we hold unsaved edits;
+        # returns False if it changed but our copy is clean (then we simply re-read it).
+        if wb_guard.check_cached(filepath, _workbook_cache[filepath]):
+            return _workbook_cache[filepath]
+        _workbook_cache.pop(filepath, None)
 
     twb_path, _ = _resolve_twb_path(filepath)
     parser = etree.XMLParser(remove_blank_text=False, strip_cdata=False)
     tree = etree.parse(twb_path, parser)
     _workbook_cache[filepath] = tree
+    wb_guard.record(filepath, tree)
     return tree
 
 
@@ -590,7 +603,9 @@ def _find_datasource(tree: etree._ElementTree, datasource_name: Optional[str]) -
     Returns (datasource_element, datasource_caption_or_name).
     """
     root = tree.getroot()
-    all_ds = root.findall(".//datasource")
+    # Only the workbook's own <datasources>; ".//datasource" would also match every reference to
+    # a datasource inside worksheets/dashboards, making a single datasource look like dozens.
+    all_ds = root.findall("datasources/datasource") or root.findall(".//datasource")
     # Filter out the internal "Parameters" datasource
     real_ds = [ds for ds in all_ds if ds.get("name", "") != "Parameters" and ds.get("caption", ds.get("name", "")) != "Parameters"]
 
@@ -674,7 +689,7 @@ def _insert_in_ds_order(ds: etree._Element, tag: str) -> etree._Element:
     # After the last child whose tag is at the same or earlier position in the order
     insert_pos = 0
     for i, child in enumerate(ds):
-        child_tag = child.tag
+        child_tag = wb_guard.strip_fcp(child.tag)
         try:
             child_idx = _DS_ELEMENT_ORDER.index(child_tag)
         except ValueError:
@@ -928,7 +943,7 @@ async def tableau_add_calculated_field(params: AddCalculatedFieldInput) -> str:
         internal_name = _sanitize_field_name(params.field_name)
 
         # Create the <column> element
-        col_elem = etree.SubElement(ds, "column")
+        col_elem = _insert_in_ds_order(ds, "column")
         col_elem.set("caption", params.field_name)
         col_elem.set("datatype", params.datatype)
         col_elem.set("name", internal_name)
@@ -1164,6 +1179,29 @@ async def tableau_save_workbook(params: SaveWorkbookInput) -> str:
 
         output = os.path.expanduser(params.output_path) if params.output_path else filepath
 
+        # Safety checks (skipped with force=true)
+        if not params.force:
+            if output == filepath and wb_guard.disk_changed(filepath):
+                return (
+                    "Error: the file changed on disk (e.g. it was saved from Tableau) after it was loaded here. "
+                    "Saving now would overwrite those changes. Save to a different output_path, re-open the "
+                    "workbook to pick up the new version, or pass force=true to overwrite anyway."
+                )
+            baseline = None
+            try:
+                _twb, _ = _resolve_twb_path(filepath)
+                baseline = etree.parse(_twb).getroot()
+            except Exception:
+                pass
+            problems = wb_guard.validate_tree(tree.getroot(), baseline)
+            if problems:
+                shown = "\n".join(f"- {p}" for p in problems[:12])
+                more = f"\n(+{len(problems) - 12} more)" if len(problems) > 12 else ""
+                return (
+                    "Error: not saved - Tableau would reject this workbook:\n"
+                    f"{shown}{more}\n\nFix the cause, or pass force=true to save anyway."
+                )
+
         # Create backup
         backup_path = None
         if params.create_backup and os.path.exists(output):
@@ -1217,6 +1255,7 @@ async def tableau_save_workbook(params: SaveWorkbookInput) -> str:
         # Clear cache for this file
         if filepath in _workbook_cache:
             del _workbook_cache[filepath]
+        wb_guard.forget(filepath)
 
         result = f"Workbook saved to `{output}`."
         if backup_path:
@@ -1550,17 +1589,25 @@ async def tableau_add_set(params: AddSetInput) -> str:
             detail = f"Members: {', '.join(params.members)}"
 
         elif params.top_n and params.top_by_field:
+            # Tableau's Top/Bottom-N set: end(N) over order(by aggregate) over level-members(all)
+            U = "{http://www.tableausoftware.com/xml/user}"
+            top = (params.top_direction or "top").lower()
             gf_top = etree.SubElement(group_elem, "groupfilter")
             gf_top.set("count", str(params.top_n))
-            gf_top.set("end", params.top_direction)
-            gf_top.set("field", f"[{params.field_name}]")
+            gf_top.set("end", "top" if top == "top" else "bottom")
             gf_top.set("function", "end")
-            gf_top.set("units", "count")
-            gf_top.set("{http://www.tableausoftware.com/xml/user}ui-marker", "filter-group")
-            gf_top.set(
-                "{http://www.tableausoftware.com/xml/user}ui-filter-by-field",
-                f"[none:{params.top_by_field}:qk]",
-            )
+            gf_top.set("units", "records")
+            gf_top.set(U + "ui-marker", "end")
+            gf_order = etree.SubElement(gf_top, "groupfilter")
+            gf_order.set("direction", "DESC" if top == "top" else "ASC")
+            gf_order.set("expression", f"SUM([{params.top_by_field}])")
+            gf_order.set("function", "order")
+            gf_order.set(U + "ui-marker", "order")
+            gf_members = etree.SubElement(gf_order, "groupfilter")
+            gf_members.set("function", "level-members")
+            gf_members.set("level", f"[{params.field_name}]")
+            gf_members.set(U + "ui-enumeration", "all")
+            gf_members.set(U + "ui-marker", "enumerate")
 
             set_type = f"Top {params.top_n}" if params.top_direction == "top" else f"Bottom {params.top_n}"
             detail = f"By: {params.top_by_field}"
@@ -1890,7 +1937,7 @@ async def tableau_format_field(params: FormatFieldInput) -> str:
                 break
 
         if target_col is None:
-            target_col = etree.SubElement(ds, "column")
+            target_col = _insert_in_ds_order(ds, "column")
             target_col.set("name", f"[{params.field_name}]")
             target_col.set("caption", params.field_name)
 
@@ -1949,7 +1996,7 @@ async def tableau_add_alias(params: AddAliasInput) -> str:
                 break
 
         if target_col is None:
-            target_col = etree.SubElement(ds, "column")
+            target_col = _insert_in_ds_order(ds, "column")
             target_col.set("name", f"[{params.field_name}]")
             target_col.set("caption", params.field_name)
 
@@ -4667,7 +4714,8 @@ def _resolve_field_full(simple_name: str, ds_elem, ds_name: str):
 # --- Tool: Add Totals ---
 
 _TABLE_ELEMENT_ORDER = [
-    "view", "panes", "rows", "cols", "subtotals", "format"
+    "view", "style", "panes", "rows", "cols", "subtotals", "tooltip-style",
+    "forecast-specification", "format"
 ]
 
 def _insert_in_table_order(table: etree._Element, tag: str) -> etree._Element:
@@ -4716,20 +4764,14 @@ async def tableau_add_totals(params: AddTotalsInput) -> str:
         if table is None:
             return f"Error: Worksheet '{params.worksheet_name}' has no <table> object."
 
-        # Add <subtotals> block if one doesn't exist
-        subtotals = table.find("subtotals")
-        if subtotals is None:
-            subtotals = _insert_in_table_order(table, "subtotals")
-            
-        # Clean current grand totals first to avoid duplicates
-        for gt in subtotals.findall("grand-total"):
-            subtotals.remove(gt)
-            
-        if params.row_totals:
-            etree.SubElement(subtotals, "grand-total", row="true")
-        if params.col_totals:
-            etree.SubElement(subtotals, "grand-total", col="true")
-
+        # Grand totals are not written: Tableau's workbook schema only defines <subtotals> as a list of
+        # fields, and none of the reference workbooks show where "Show Grand Totals" is persisted.
+        # The previous <grand-total> element made Tableau reject the whole file, so refuse instead.
+        return (
+            "Error: grand totals are not supported by this server. Tableau's file format has no "
+            "<grand-total> element (it rejects the workbook), and the real location of the setting is unknown. "
+            "Turn them on in Tableau: Analysis > Totals > Show Row/Column Grand Totals."
+        )
         _workbook_cache[os.path.expanduser(params.filepath)] = tree
         return (
             f"Successfully added Grand Totals to '{params.worksheet_name}'.\n\n"
@@ -4937,7 +4979,7 @@ async def tableau_create_worksheet(params: CreateWorksheetInput) -> str:
 
         # <mark>
         mark = etree.SubElement(pane, "mark")
-        mark.set("class", "Multipolygon" if is_poly_map else params.mark_type)
+        mark.set("class", "Multipolygon" if is_poly_map else wb_guard.normalize_mark(params.mark_type))
         if is_poly_map:
             etree.SubElement(pane, "mark-sizing").set("mark-sizing-setting", "marks-scaling-off")
 
@@ -5126,6 +5168,15 @@ def _new_view_filter(view, nsmap):
         view.insert(0, filt)
     return filt
 
+def _member_literal(value: str, info: dict) -> str:
+    """Tableau writes filter members as literals: strings are double-quoted, numbers are not."""
+    col = info.get("column_elem")
+    datatype = col.get("datatype") if col is not None else "string"
+    if datatype in ("integer", "real"):
+        return str(value)
+    return '"' + str(value).replace('"', '""') + '"'
+
+
 @mcp.tool(
     name="tableau_add_worksheet_filter",
     annotations={
@@ -5201,6 +5252,11 @@ async def tableau_add_worksheet_filter(params: AddWorksheetFilterInput) -> str:
         qualified_ref = info["qualified_ref"]
         qualified_name = info["qualified_name"]
 
+        # The filtered field must be declared in the sheet's dependencies, or Tableau warns on load
+        if not info.get("generated") and info.get("column_elem") is not None:
+            _ensure_view_dependency(view, ds_name, info["column_elem"], qualified_name,
+                                    info["derivation"], info["ci_type"])
+
         # Check if filter already exists for this field — remove it first
         for existing in view.findall("filter"):
             if existing.get("column") == qualified_ref:
@@ -5233,7 +5289,7 @@ async def tableau_add_worksheet_filter(params: AddWorksheetFilterInput) -> str:
                     gf = etree.SubElement(filt, "groupfilter")
                     gf.set("function", "member")
                     gf.set("level", qualified_name)
-                    gf.set("member", params.values[0])
+                    gf.set("member", _member_literal(params.values[0], info))
                     gf.set("{http://www.tableausoftware.com/xml/user}ui-domain", "relevant")
                     gf.set("{http://www.tableausoftware.com/xml/user}ui-enumeration", "inclusive")
                     gf.set("{http://www.tableausoftware.com/xml/user}ui-marker", "enumerate")
@@ -5248,7 +5304,7 @@ async def tableau_add_worksheet_filter(params: AddWorksheetFilterInput) -> str:
                         member = etree.SubElement(gf, "groupfilter")
                         member.set("function", "member")
                         member.set("level", qualified_name)
-                        member.set("member", val)
+                        member.set("member", _member_literal(val, info))
                 desc = f"include {len(params.values)} values: {', '.join(params.values[:5])}"
                 if len(params.values) > 5:
                     desc += f"... (+{len(params.values) - 5} more)"
@@ -5273,7 +5329,7 @@ async def tableau_add_worksheet_filter(params: AddWorksheetFilterInput) -> str:
                     exc = etree.SubElement(gf, "groupfilter")
                     exc.set("function", "member")
                     exc.set("level", qualified_name)
-                    exc.set("member", params.values[0])
+                    exc.set("member", _member_literal(params.values[0], info))
                 else:
                     exc_union = etree.SubElement(gf, "groupfilter")
                     exc_union.set("function", "union")
@@ -5281,7 +5337,7 @@ async def tableau_add_worksheet_filter(params: AddWorksheetFilterInput) -> str:
                         member = etree.SubElement(exc_union, "groupfilter")
                         member.set("function", "member")
                         member.set("level", qualified_name)
-                        member.set("member", val)
+                        member.set("member", _member_literal(val, info))
 
                 desc = f"exclude {len(params.values)} values: {', '.join(params.values[:5])}"
                 if len(params.values) > 5:
@@ -5538,6 +5594,96 @@ def _find_column_in_ds(ds, field_name):
     return None
 
 
+_PANE_ORDER = ["view", "mark", "mark-sizing", "add-in", "encodings", "hidden-fields", "drop-line",
+               "trendline", "reference-line", "customized-tooltip", "customized-label", "style"]
+
+
+def _place_in_pane(pane: etree._Element, elem: etree._Element) -> etree._Element:
+    """Insert `elem` into a <pane> at its schema position (e.g. <reference-line> goes after
+    <encodings>/<trendline> and before <customized-tooltip>/<style>)."""
+    idx = _PANE_ORDER.index(elem.tag)
+    pos = 0
+    for i, child in enumerate(pane):
+        t = wb_guard.strip_fcp(child.tag)
+        if t in _PANE_ORDER and _PANE_ORDER.index(t) <= idx:
+            pos = i + 1
+    pane.insert(pos, elem)
+    return elem
+
+
+def _ws_layout_options(ws: etree._Element) -> etree._Element:
+    """<worksheet><layout-options> (find or create as the first child, where the schema wants it).
+    The worksheet title lives in <layout-options><title>."""
+    lo = ws.find("layout-options")
+    if lo is None:
+        lo = etree.Element("layout-options")
+        ws.insert(0, lo)
+    return lo
+
+
+def _ws_style(ws: etree._Element) -> etree._Element:
+    """<worksheet><table><style> (find or create). Tableau has no <style> directly under <worksheet>."""
+    table = ws.find("table")
+    if table is None:
+        raise ValueError(f"Worksheet '{ws.get('name')}' has no <table>")
+    return _worksheet_table_style(table)
+
+
+def _worksheet_table_style(table: etree._Element) -> etree._Element:
+    """Return the worksheet's <table><style>, creating it right after <view> if missing."""
+    style = table.find("style")
+    if style is None:
+        style = etree.Element("style")
+        view = table.find("view")
+        if view is not None:
+            view.addnext(style)
+        else:
+            table.insert(0, style)
+    return style
+
+
+def _place_in_view_tail(view: etree._Element, elem: etree._Element) -> etree._Element:
+    """Insert a view-level element (sorts, filters...) before <slices>/<aggregation>, where the
+    schema wants it. (Appending puts it after <aggregation>, which Tableau rejects.)"""
+    for tag in ("slices", "aggregation", "calcs-on-densified-marks"):
+        anchor = view.find(tag)
+        if anchor is not None:
+            anchor.addprevious(elem)
+            return elem
+    view.append(elem)
+    return elem
+
+
+def _ensure_view_dependency(view, ds_name, col_elem, qualified_name, derivation, ci_type):
+    """Make sure the worksheet's <datasource-dependencies> declares a column and the
+    column-instance `qualified_name` that a sort/reference line refers to."""
+    deps = next((d for d in view.findall("datasource-dependencies") if d.get("datasource") == ds_name), None)
+    if deps is None:
+        deps = etree.Element("datasource-dependencies")
+        deps.set("datasource", ds_name)
+        anchor = view.find("datasources")
+        if anchor is not None:
+            anchor.addnext(deps)
+        else:
+            view.insert(0, deps)
+    internal = col_elem.get("name")
+    if not any(c.get("name") == internal for c in deps.findall("column")):
+        # columns must precede column-instances
+        newcol = copy.deepcopy(col_elem)
+        first_ci = deps.find("column-instance")
+        if first_ci is not None:
+            first_ci.addprevious(newcol)
+        else:
+            deps.append(newcol)
+    if not any(ci.get("name") == qualified_name for ci in deps.findall("column-instance")):
+        ci = etree.SubElement(deps, "column-instance")
+        ci.set("column", internal)
+        ci.set("derivation", derivation)
+        ci.set("name", qualified_name)
+        ci.set("pivot", "key")
+        ci.set("type", ci_type)
+
+
 @mcp.tool(
     name="tableau_add_sort",
     description="Add sorting to a worksheet field. Supports natural (alphabetic), field-based (by measure), and manual ordering."
@@ -5587,59 +5733,64 @@ async def tableau_add_sort(params: AddSortInput) -> str:
             return f"Error: Worksheet has no view element."
         
         # Remove existing sort on this field
-        for existing_sort in view.findall("manual-sort"):
-            if existing_sort.get("column") == qualified:
-                view.remove(existing_sort)
-        for existing_sort in view.findall("sort"):
-            if existing_sort.get("column") == qualified:
-                view.remove(existing_sort)
+        for tag in ("manual-sort", "computed-sort"):
+            for existing_sort in view.findall(tag):
+                if existing_sort.get("column") == qualified:
+                    view.remove(existing_sort)
         
         direction = params.direction.upper()
         if direction not in ("ASC", "DESC"):
             return "Error: direction must be 'ASC' or 'DESC'"
         
         if params.sort_type == "natural":
-            sort_elem = etree.SubElement(view, "sort")
-            sort_elem.set("class", "natural")
+            # Tableau has no separate "natural" element: sorting a field by itself is a computed sort.
+            sort_elem = etree.Element("computed-sort")
             sort_elem.set("column", qualified)
             sort_elem.set("direction", direction)
+            sort_elem.set("using", qualified)
             desc = f"natural {direction}"
             
         elif params.sort_type == "field":
             if not params.sort_by_field:
                 return "Error: 'sort_by_field' required for field-based sort."
             
-            # Resolve sort-by field
             sort_col = _find_column_in_ds(ds, params.sort_by_field)
-            
             if sort_col is None:
                 return f"Error: Sort-by field '{params.sort_by_field}' not found in datasource."
             
             sort_col_name = sort_col.get("name", "").strip("[]")
-            sort_qualified = f"[{ds_name}].[{sort_col_name}]"
+            agg = (params.sort_aggregation or "sum").lower()
+            agg_prefix = {"sum": "sum", "avg": "avg", "average": "avg", "min": "min", "max": "max",
+                          "count": "cnt", "countd": "ctd"}.get(agg, "sum")
+            sort_inst = f"[{agg_prefix}:{sort_col_name}:qk]"
+            _ensure_view_dependency(view, ds_name, sort_col, sort_inst,
+                                    _PREFIX_TO_DERIVATION.get(agg_prefix, agg.capitalize()), "quantitative")
+            _ensure_view_dependency(view, ds_name, field_col, qualified[len(f"[{ds_name}]."):],
+                                    "None" if role == "dimension" else "Sum", "nominal" if role == "dimension" else "quantitative")
             
-            sort_elem = etree.SubElement(view, "sort")
-            sort_elem.set("class", "computed")
+            sort_elem = etree.Element("computed-sort")
             sort_elem.set("column", qualified)
             sort_elem.set("direction", direction)
-            sort_elem.set("using", sort_qualified)
-            sort_elem.set("{http://www.tableausoftware.com/xml/user}sort-by-field-aggregation", params.sort_aggregation)
-            desc = f"by {params.sort_by_field} ({params.sort_aggregation}) {direction}"
+            sort_elem.set("using", f"[{ds_name}].{sort_inst}")
+            desc = f"by {params.sort_by_field} ({agg_prefix}) {direction}"
             
         elif params.sort_type == "manual":
             if not params.manual_order:
                 return "Error: 'manual_order' required for manual sort."
             
-            sort_elem = etree.SubElement(view, "manual-sort")
+            sort_elem = etree.Element("manual-sort")
             sort_elem.set("column", qualified)
             sort_elem.set("direction", direction)
+            dictionary = etree.SubElement(sort_elem, "dictionary")
             for val in params.manual_order:
-                member = etree.SubElement(sort_elem, "dictionary")
-                member.set("member", val)
+                bucket = etree.SubElement(dictionary, "bucket")
+                bucket.text = f'"{val}"'
             desc = f"manual order ({len(params.manual_order)} values) {direction}"
+        
         else:
             return f"Error: Unknown sort_type '{params.sort_type}'. Use 'natural', 'field', or 'manual'."
         
+        _place_in_view_tail(view, sort_elem)
         _workbook_cache[os.path.expanduser(params.filepath)] = tree
         
         return (
@@ -5699,9 +5850,7 @@ async def tableau_set_color_palette(params: SetColorPaletteInput) -> str:
         
         if color_to_set:
             # Find or create style > style-rule[element='mark']
-            style = ws.find("style")
-            if style is None:
-                style = etree.SubElement(ws, "style")
+            style = _ws_style(ws)
             
             mark_rule = None
             for rule in style.findall("style-rule"):
@@ -5803,84 +5952,64 @@ async def tableau_create_combo_chart(params: CreateComboChartInput) -> str:
         tree = _parse_workbook(params.filepath)
         root = tree.getroot()
         
-        ds, ds_caption = _find_datasource(tree, params.datasource_name)
-        ds_name = ds.get("name", "")
-        
-        # Check worksheet name
-        existing_names = [w.get("name", "") for w in root.findall(".//worksheet")]
-        if params.worksheet_name in existing_names:
-            return f"Error: Worksheet '{params.worksheet_name}' already exists."
+        # Build the base sheet with the proven worksheet builder (correct view, dependencies,
+        # simple-id and window), then turn it into a dual-axis combo.
+        res = await tableau_create_worksheet(CreateWorksheetInput(
+            filepath=params.filepath, worksheet_name=params.worksheet_name,
+            datasource_name=params.datasource_name, rows=[params.measure_1, params.measure_2],
+            cols=list(params.dimensions), mark_type="Automatic"))
+        if not str(res).startswith("✅"):
+            return str(res)
 
-        ws = etree.Element("worksheet", name=params.worksheet_name)
-        worksheets_parent = root.find("worksheets")
-        if worksheets_parent is None:
-            worksheets_parent = etree.SubElement(root, "worksheets")
-        worksheets_parent.append(ws)
-        etree.SubElement(ws, "datasource-dependencies", datasource=ds_name)
-        
-        table = etree.SubElement(ws, "table")
-        view = etree.SubElement(table, "view")
-        datasources_view = etree.SubElement(view, "datasources")
-        etree.SubElement(datasources_view, "datasource", caption=ds_caption, name=ds_name)
+        tree = _parse_workbook(params.filepath)
+        root = tree.getroot()
+        ws = next(w for w in root.iter("worksheet") if w.get("name") == params.worksheet_name)
+        table = ws.find("table")
+        rows_el = table.find("rows")
+        refs = [r.strip() for r in (rows_el.text or "").strip("() ").split(" / ")]
+        if len(refs) != 2:
+            return f"Error: could not resolve the two measures for the combo chart (got {refs})."
+        rows_el.text = "(" + " + ".join(refs) + ")"   # '+' = dual axis (merged shelf), '/' would stack
 
-        # Resolve fields
-        dim_refs = []
-        for dim in params.dimensions:
-            fd = _resolve_field_full(dim, ds, ds_name)
-            if not fd:
-                return f"Error: Dimension field '{dim}' could not be resolved."
-            dim_refs.append(fd["qualified_name"])
-            
-        m1 = _resolve_field_full(params.measure_1, ds, ds_name)
-        if not m1: return f"Error: Measure '{params.measure_1}' could not be resolved."
-        
-        m2 = _resolve_field_full(params.measure_2, ds, ds_name)
-        if not m2: return f"Error: Measure '{params.measure_2}' could not be resolved."
+        # Panes: the "All" pane (no id) followed by one pane per measure
+        panes = table.find("panes")
+        for old in list(panes):
+            panes.remove(old)
 
-        # Setup Panes (Dual Axis = 2 panes)
-        panes = etree.SubElement(table, "panes")
-        
-        # Pane 1 (Primary axis)
-        pane1 = etree.SubElement(panes, "pane", {"selection-relaxation-option": "selection-relaxation-allow"})
-        etree.SubElement(pane1, "view")
-        etree.SubElement(pane1, "mark", {"class": params.measure_1_mark})
-        
-        # Pane 2 (Secondary axis)
-        pane2 = etree.SubElement(panes, "pane", {"id": "1", "selection-relaxation-option": "selection-relaxation-allow", "y-axis-name": m2["qualified_name"]})
-        etree.SubElement(pane2, "view")
-        etree.SubElement(pane2, "mark", {"class": params.measure_2_mark})
+        def _pane(mark, pane_id=None, axis=None, color=None):
+            pane = etree.SubElement(panes, "pane")
+            if pane_id is not None:
+                pane.set("id", str(pane_id))
+            pane.set("selection-relaxation-option", "selection-relaxation-allow")
+            if axis:
+                pane.set("y-axis-name", axis)
+            etree.SubElement(etree.SubElement(pane, "view"), "breakdown").set("value", "auto")
+            etree.SubElement(pane, "mark").set("class", mark)
+            if color:
+                st = etree.SubElement(pane, "style")
+                rule = etree.SubElement(st, "style-rule")
+                rule.set("element", "mark")
+                fmt = etree.SubElement(rule, "format")
+                fmt.set("attr", "mark-color")
+                fmt.set("value", color)
+            return pane
 
-        # Style rule for colors
-        style = etree.SubElement(ws, "style")
-        if params.measure_1_color or params.measure_2_color:
-            rule_mark = etree.SubElement(style, "style-rule", {"element": "mark"})
-            if params.measure_1_color:
-                etree.SubElement(rule_mark, "format", {"attr": "mark-color", "value": params.measure_1_color, "id": "0"})
-            if params.measure_2_color:
-                etree.SubElement(rule_mark, "format", {"attr": "mark-color", "value": params.measure_2_color, "id": "1"})
+        _pane("Automatic")
+        _pane(wb_guard.normalize_mark(params.measure_1_mark), 1, refs[0], params.measure_1_color)
+        _pane(wb_guard.normalize_mark(params.measure_2_mark), 2, refs[1], params.measure_2_color)
 
-        # Rows and Cols
-        rows = etree.SubElement(table, "rows")
-        rows.text = f"{m1['qualified_name']}, {m2['qualified_name']}"
-        
-        cols = etree.SubElement(table, "cols")
-        if dim_refs:
-            cols.text = ", ".join(dim_refs)
-            
-        # Synchronization
         if params.synchronize_axes:
-            # Add a style-rule for axes synchronization instead of table-level format if using multiple measures
-            rule_axis = etree.SubElement(style, "style-rule", {"element": "axis"})
-            etree.SubElement(rule_axis, "format", {"attr": "sync-axes", "value": "true"})
+            style = _worksheet_table_style(table)
+            rule = etree.SubElement(style, "style-rule")
+            rule.set("element", "axis")
+            enc = etree.SubElement(rule, "encoding")
+            enc.set("attr", "space")
+            enc.set("class", "0")
+            enc.set("field", refs[1])
+            enc.set("field-type", "quantitative")
+            enc.set("synchronized", "true")
+            enc.set("type", "space")
 
-        # Window
-        windows_parent = root.find("windows")
-        if windows_parent is None:
-            windows_parent = etree.SubElement(root, "windows")
-        win = etree.SubElement(windows_parent, "window", {"class": "worksheet", "name": params.worksheet_name})
-        win_viewpoints = etree.SubElement(win, "viewpoints")
-        etree.SubElement(win_viewpoints, "viewpoint", {"name": m1["qualified_name"]})
-        
         _workbook_cache[os.path.expanduser(params.filepath)] = tree
         return (
             f"Successfully created combo chart '{params.worksheet_name}'.\n\n"
@@ -6441,6 +6570,10 @@ async def tableau_duplicate_worksheet(params: DuplicateWorksheetInput) -> str:
         import copy
         new_ws = copy.deepcopy(source_ws)
         new_ws.set("name", params.new_name)
+        # Tableau requires every worksheet's <simple-id uuid> to be unique
+        import uuid as _uuid
+        for _sid in new_ws.findall("simple-id"):
+            _sid.set("uuid", "{" + str(_uuid.uuid4()).upper() + "}")
         
         # Insert after source worksheet
         parent = source_ws.getparent()
@@ -6546,14 +6679,10 @@ async def tableau_modify_worksheet(params: ModifyWorksheetInput) -> str:
         
         # 1. Change mark type
         if params.mark_type:
-            valid_marks = {
-                "Automatic": "Automatic", "Bar": "Bar", "Line": "Line",
-                "Area": "Area", "Circle": "Circle", "Square": "Square",
-                "Shape": "Shape", "Pie": "Pie", "Gantt Bar": "Gantt Bar",
-                "Text": "Text", "Map": "Map"
-            }
-            if params.mark_type not in valid_marks:
-                return f"Error: Invalid mark type '{params.mark_type}'. Valid: {', '.join(valid_marks)}"
+            try:
+                new_class = wb_guard.normalize_mark(params.mark_type)
+            except ValueError as ve:
+                return f"Error: {ve}"
             
             mark = table.find(".//mark")
             if mark is None:
@@ -6563,15 +6692,13 @@ async def tableau_modify_worksheet(params: ModifyWorksheetInput) -> str:
                     mark = etree.SubElement(panes[0], "mark")
             
             if mark is not None:
-                mark.set("class", valid_marks[params.mark_type])
+                mark.set("class", new_class)
                 changes.append(f"Mark type → {params.mark_type}")
         
         # 2. Change title
         if params.title is not None:
             # Find or create title element in layout
-            layout = ws.find(".//layout")
-            if layout is None:
-                layout = etree.SubElement(ws, "layout")
+            layout = _ws_layout_options(ws)
             
             # Update title
             title_elem = layout.find("title")
@@ -6960,8 +7087,13 @@ async def tableau_add_reference_line(params: AddReferenceLineInput) -> str:
         view = table.find("view")
         if view is None:
             view = etree.SubElement(table, "view")
+        pane = table.find("panes/pane")
+        if pane is None:
+            return "Error: worksheet has no pane to attach a reference line to."
+        _ensure_view_dependency(view, ds_name, field_col, f"[sum:{col_name}:qk]", "Sum", "quantitative")
         
-        rl = etree.SubElement(view, "reference-line")
+        rl = etree.Element("reference-line")
+        _place_in_pane(pane, rl)
         rl.set("axis-column", axis_qualified)
         rl.set("enable-instant-analytics", "true")
         rl.set("formula", params.formula if params.formula != "custom" else "average")
@@ -6982,9 +7114,7 @@ async def tableau_add_reference_line(params: AddReferenceLineInput) -> str:
         
         # Style the line color in style-rule
         if params.line_color:
-            style = ws.find("style")
-            if style is None:
-                style = etree.SubElement(ws, "style")
+            style = _worksheet_table_style(table)
             refline_rule = None
             for rule in style.findall("style-rule"):
                 if rule.get("element") == "refline":
@@ -7048,9 +7178,7 @@ async def tableau_set_axis(params: SetAxisInput) -> str:
         changes = []
         
         # Find or create style
-        style = ws.find("style")
-        if style is None:
-            style = etree.SubElement(ws, "style")
+        style = _ws_style(ws)
         
         # Find or create axis style-rule
         axis_rule = None
@@ -7178,9 +7306,7 @@ async def tableau_set_worksheet_format(params: SetWorksheetFormatInput) -> str:
         if ws is None:
             return f"Error: Worksheet '{params.worksheet_name}' not found."
         
-        style = ws.find("style")
-        if style is None:
-            style = etree.SubElement(ws, "style")
+        style = _ws_style(ws)
         
         def get_or_create_rule(element_name):
             for rule in style.findall("style-rule"):
@@ -7833,13 +7959,12 @@ async def tableau_set_worksheet_title(params: SetWorksheetTitleInput) -> str:
 
         if params.hide_title:
             # Set title to hidden
-            title_el = ws.find("title")
+            _lo = ws.find("layout-options")
+            title_el = _lo.find("title") if _lo is not None else None
             if title_el is not None:
-                ws.remove(title_el)
+                _lo.remove(title_el)
             # Use style-rule to hide
-            style = ws.find("style")
-            if style is None:
-                style = etree.SubElement(ws, "style")
+            style = _ws_style(ws)
             for rule in style.findall("style-rule"):
                 if rule.get("element") == "title":
                     style.remove(rule)
@@ -7855,9 +7980,10 @@ async def tableau_set_worksheet_title(params: SetWorksheetTitleInput) -> str:
             )
 
         # Set title
-        title_el = ws.find("title")
+        _lo = _ws_layout_options(ws)
+        title_el = _lo.find("title")
         if title_el is None:
-            title_el = etree.SubElement(ws, "title")
+            title_el = etree.SubElement(_lo, "title")
         # Clear existing content
         for child in list(title_el):
             title_el.remove(child)
@@ -7873,7 +7999,7 @@ async def tableau_set_worksheet_title(params: SetWorksheetTitleInput) -> str:
         run.text = params.title_text
 
         # Make sure title is visible
-        style = ws.find("style")
+        style = ws.find("table/style")
         if style is not None:
             for rule in style.findall("style-rule"):
                 if rule.get("element") == "title":
@@ -8583,16 +8709,10 @@ async def tableau_set_mark_type(params: SetMarkTypeInput) -> str:
         if table is None:
             return "Error: No table element."
 
-        valid_types = {
-            "automatic": "Automatic", "bar": "Bar", "line": "Line",
-            "area": "Area", "circle": "Circle", "square": "Square",
-            "shape": "Shape", "pie": "Pie", "gantt bar": "Gantt Bar",
-            "text": "Text", "map": "Map", "polygon": "Polygon",
-            "density": "Density"
-        }
-        mt = valid_types.get(params.mark_type.lower())
-        if not mt:
-            return f"Error: Invalid mark type. Use: {', '.join(valid_types.values())}"
+        try:
+            mt = wb_guard.normalize_mark(params.mark_type)
+        except ValueError as ve:
+            return f"Error: {ve}"
 
         # Find or create pane > mark
         for pane in table.findall(".//pane"):
@@ -9075,9 +9195,7 @@ async def tableau_set_legend(params: SetLegendInput) -> str:
         if ws is None:
             return f"Error: Worksheet '{params.worksheet_name}' not found."
 
-        style = ws.find("style")
-        if style is None:
-            style = etree.SubElement(ws, "style")
+        style = _ws_style(ws)
 
         legend_el_name = f"{params.legend_type}-legend"
 
@@ -9221,6 +9339,39 @@ async def tableau_remove_annotation(params: RemoveAnnotationInput) -> str:
             f"✅ Removed {removed} annotation(s) from **{params.worksheet_name}**\n\n"
             f"**Important:** Call `tableau_save_workbook` to persist."
         )
+    except Exception as e:
+        return f"Error: {type(e).__name__}: {e}"
+
+
+# =============================================================================
+# Tool: Verify workbook loads in Tableau Desktop
+# =============================================================================
+
+class VerifyWorkbookInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    filepath: str = Field(..., description="Absolute path to a saved .twb or .twbx file", min_length=1)
+    timeout: int = Field(default=60, ge=10, le=300, description="Seconds to wait for Tableau to load the file")
+    close: bool = Field(default=True, description="Close the Tableau instance this check launched afterwards")
+
+
+@mcp.tool(
+    name="tableau_verify_workbook",
+    annotations={"title": "Verify Workbook Loads in Tableau", "readOnlyHint": True, "destructiveHint": False,
+                 "idempotentHint": True, "openWorldHint": False},
+)
+async def tableau_verify_workbook(params: VerifyWorkbookInput) -> str:
+    """Open a saved workbook in Tableau Desktop (macOS) and report whether it loads.
+
+    Launches a separate Tableau instance, reads Tableau's own log for the load result and any
+    `Error(line,col)` details (mapped to the worksheet they are in), dismisses an error dialog
+    if one appears, then closes that instance. Save the workbook first - this checks the file on
+    disk, not unsaved in-memory edits. Takes ~6-30 seconds and briefly shows a Tableau window.
+    """
+    try:
+        import asyncio
+        path = os.path.expanduser(params.filepath)
+        r = await asyncio.to_thread(tableau_verify.verify, path, params.timeout, params.close)
+        return tableau_verify.format_result(path, r)
     except Exception as e:
         return f"Error: {type(e).__name__}: {e}"
 
