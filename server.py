@@ -3916,6 +3916,7 @@ class CreateWorksheetInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     filepath: str = Field(..., description="Absolute path to a .twb or .twbx file", min_length=1)
     worksheet_name: str = Field(..., description="Name for the new worksheet", min_length=1)
+    measure_filter: List[str] = Field(default_factory=list, description="Measures to show via Measure Names/Values (optional)")
     datasource_name: str = Field(
         None,
         description="Datasource name. If omitted and only one datasource exists, it is used automatically.",
@@ -4584,6 +4585,21 @@ def _resolve_field_full(simple_name: str, ds_elem, ds_name: str):
     if not clean:
         return None
 
+    # Tableau auto-generated geo fields: referenced only on shelves/encodings,
+    # never declared as <column> in datasource-dependencies.
+    if clean in ("Latitude (generated)", "Longitude (generated)", "Geometry (generated)"):
+        return {
+            "qualified_ref": f"[{ds_name}].[{clean}]",
+            "qualified_name": f"[{clean}]",
+            "column_elem": None,
+            "internal_name": clean,
+            "prefix": None,
+            "suffix": None,
+            "derivation": None,
+            "ci_type": None,
+            "generated": True,
+        }
+
     explicit_prefix = None
     explicit_suffix = None
     
@@ -4599,8 +4615,11 @@ def _resolve_field_full(simple_name: str, ds_elem, ds_name: str):
     clean = clean.replace(" (Custom SQL Query)", "")
 
     # Search: caption first, then internal name
+    # Prefer the datasource's own top-level <column> definitions (they carry role/type
+    # and bracketed names); raw table columns nested deeper lack them.
+    _cols = [c for c in ds_elem.findall("column") if c.get("role")] or ds_elem.findall(".//column")
     for match_pass in ("caption", "internal"):
-        for col in ds_elem.findall(".//column"):
+        for col in _cols:
             caption = col.get("caption", "").replace(" (Custom SQL Query)", "")
             name = col.get("name", "")
             internal = name.strip("[]").replace(" (Custom SQL Query)", "")
@@ -4826,6 +4845,13 @@ async def tableau_create_worksheet(params: CreateWorksheetInput) -> str:
         ds_ref.set("caption", ds_caption)
         ds_ref.set("name", ds_name)
 
+        # Filled-polygon map: Map mark + generated lat/long on shelves -> Multipolygon + geometry
+        is_poly_map = (params.mark_type.lower() == "map"
+                       and any(resolved.get(f, {}).get("generated") for f in list(params.rows) + list(params.cols)))
+        if is_poly_map:
+            ms = etree.SubElement(view, "mapsources")
+            etree.SubElement(ms, "mapsource").set("name", "Tableau")
+
         # <datasource-dependencies>
         deps = etree.SubElement(view, "datasource-dependencies")
         deps.set("datasource", ds_name)
@@ -4845,7 +4871,7 @@ async def tableau_create_worksheet(params: CreateWorksheetInput) -> str:
                     
             if measure_filter_refs:
                 # Force Mark Type to Square for a grid
-                params.mark_type = "square"
+                params.mark_type = "Square"
                 # Add Measure Names to cols if not already in cols or rows
                 if "[:Measure Names]" not in params.cols and "[:Measure Names]" not in params.rows:
                     params.cols.append("[:Measure Names]")
@@ -4857,7 +4883,7 @@ async def tableau_create_worksheet(params: CreateWorksheetInput) -> str:
                         "qualified_name": "[:Measure Names]",
                         "derivation": "None",
                         "ci_type": "nominal",
-                        "column_elem": etree.Element("column", {"name": "[:Measure Names]", "role": "dimension", "type": "nominal"})
+                        "column_elem": etree.Element("column", {"datatype": "string", "name": "[:Measure Names]", "role": "dimension", "type": "nominal"})
                     }
                 if "[Multiple Values]" not in resolved:
                     resolved["[Multiple Values]"] = {
@@ -4866,7 +4892,7 @@ async def tableau_create_worksheet(params: CreateWorksheetInput) -> str:
                         "qualified_name": "[Multiple Values]",
                         "derivation": "None",
                         "ci_type": "quantitative",
-                        "column_elem": etree.Element("column", {"name": "[Multiple Values]", "role": "measure", "type": "quantitative"})
+                        "column_elem": etree.Element("column", {"datatype": "real", "name": "[Multiple Values]", "role": "measure", "type": "quantitative"})
                     }
                 # Force Text encoding to [Multiple Values]
                 params.label = "[Multiple Values]"
@@ -4875,6 +4901,8 @@ async def tableau_create_worksheet(params: CreateWorksheetInput) -> str:
         added_columns = set()
         added_instances = set()
         for fname, info in resolved.items():
+            if info.get("generated"):
+                continue
             internal = info["internal_name"]
             if internal not in added_columns:
                 # Deep copy the column element from the datasource
@@ -4885,7 +4913,7 @@ async def tableau_create_worksheet(params: CreateWorksheetInput) -> str:
             qname = info["qualified_name"]
             if qname not in added_instances:
                 ci = etree.SubElement(deps, "column-instance")
-                ci.set("column", f"[{internal}]")
+                ci.set("column", internal if internal.startswith("[") else f"[{internal}]")
                 ci.set("derivation", info["derivation"])
                 ci.set("name", qname)
                 ci.set("pivot", "key")
@@ -4909,7 +4937,9 @@ async def tableau_create_worksheet(params: CreateWorksheetInput) -> str:
 
         # <mark>
         mark = etree.SubElement(pane, "mark")
-        mark.set("class", params.mark_type)
+        mark.set("class", "Multipolygon" if is_poly_map else params.mark_type)
+        if is_poly_map:
+            etree.SubElement(pane, "mark-sizing").set("mark-sizing-setting", "marks-scaling-off")
 
         # <encodings>
         encodings = etree.SubElement(pane, "encodings")
@@ -4926,6 +4956,8 @@ async def tableau_create_worksheet(params: CreateWorksheetInput) -> str:
             if d in resolved:
                 enc = etree.SubElement(encodings, "lod")
                 enc.set("column", resolved[d]["qualified_ref"])
+        if is_poly_map:
+            etree.SubElement(encodings, "geometry").set("column", f"[{ds_name}].[Geometry (generated)]")
 
         # <rows> and <cols>
         def _build_shelf(field_names):
@@ -4946,7 +4978,8 @@ async def tableau_create_worksheet(params: CreateWorksheetInput) -> str:
         if measure_filter_refs:
             # We need to use the specialized namespace for Tableau operations
             NS_USER = "http://www.tableausoftware.com/xml/user"
-            filter_elem = etree.SubElement(table, "filter")
+            filter_elem = etree.Element("filter")
+            agg.addprevious(filter_elem)  # DTD: <filter> lives in <view>, before <aggregation>
             filter_elem.set("class", "categorical")
             filter_elem.set("column", resolved["[:Measure Names]"]["qualified_ref"])
             
@@ -4956,10 +4989,10 @@ async def tableau_create_worksheet(params: CreateWorksheetInput) -> str:
             for ref in measure_filter_refs:
                 sub_gf = etree.SubElement(gf, "groupfilter")
                 sub_gf.set("function", "member")
-                sub_gf.set("level", resolved["[:Measure Names]"]["qualified_ref"])
+                sub_gf.set("level", "[:Measure Names]")
                 # Extract the pure string name explicitly, e.g. [sum:Bonus:qk] -> turn it into a string literal
                 # e.g &quot;[federated.0p2e2a012q2x2g139ok1g04y6e80].[sum:Bonus:qk]&quot;
-                sub_gf.set("member", f"&quot;{ref}&quot;")
+                sub_gf.set("member", f'"{ref}"')  # lxml escapes " as &quot; on write
 
         # <simple-id>
         sid = etree.SubElement(ws, "simple-id")
@@ -5082,6 +5115,17 @@ class AddWorksheetFilterInput(BaseModel):
     )
 
 
+
+def _new_view_filter(view, nsmap):
+    """Create a <filter> in schema order: after datasource-dependencies / existing filters, before sorts/aggregation."""
+    filt = etree.Element("filter", nsmap=nsmap)
+    anchors = view.findall("filter") or view.findall("datasource-dependencies")
+    if anchors:
+        anchors[-1].addnext(filt)
+    else:
+        view.insert(0, filt)
+    return filt
+
 @mcp.tool(
     name="tableau_add_worksheet_filter",
     annotations={
@@ -5167,7 +5211,7 @@ async def tableau_add_worksheet_filter(params: AddWorksheetFilterInput) -> str:
         mode = params.mode.lower()
 
         if filter_type == "categorical":
-            filt = etree.SubElement(view, "filter", nsmap=nsmap)
+            filt = _new_view_filter(view, nsmap)
             filt.set("class", "categorical")
             filt.set("column", qualified_ref)
 
@@ -5246,7 +5290,7 @@ async def tableau_add_worksheet_filter(params: AddWorksheetFilterInput) -> str:
                 return f"Error: Unknown mode '{mode}' for categorical filter. Use 'include', 'exclude', or 'all'."
 
         elif filter_type == "quantitative":
-            filt = etree.SubElement(view, "filter", nsmap=nsmap)
+            filt = _new_view_filter(view, nsmap)
             filt.set("class", "quantitative")
             filt.set("column", qualified_ref)
             filt.set("included-values", "in-range")
@@ -8431,11 +8475,17 @@ async def tableau_add_dashboard_filter(params: AddDashboardFilterInput) -> str:
                 ws = w
                 break
         ds, ds_name = _find_ws_datasource(root, ws)
-        col = _find_column_in_ds(ds, params.field_name)
+        _fn = params.field_name.strip("[]")
+        _parts = _fn.split(":")
+        if len(_parts) == 3:
+            _pre, _fn, _suf = _parts
+        else:
+            _pre, _suf = "none", "nk"
+        col = _find_column_in_ds(ds, _fn)
         if col is None:
             return f"Error: Field '{params.field_name}' not found."
         col_name = col.get("name", "").strip("[]")
-        qualified = f"[{ds_name}].[none:{col_name}:nk]"
+        qualified = f"[{ds_name}].[{_pre}:{col_name}:{_suf}]"
 
         # Add filter zone to dashboard
         zones = db.find(".//zones")
