@@ -9360,11 +9360,11 @@ class VerifyWorkbookInput(BaseModel):
                  "idempotentHint": True, "openWorldHint": False},
 )
 async def tableau_verify_workbook(params: VerifyWorkbookInput) -> str:
-    """Open a saved workbook in Tableau Desktop (macOS) and report whether it loads.
+    """Open a saved workbook in Tableau Desktop (macOS or Windows) and report whether it loads.
 
     Launches a separate Tableau instance, reads Tableau's own log for the load result and any
-    `Error(line,col)` details (mapped to the worksheet they are in), dismisses an error dialog
-    if one appears, then closes that instance. Save the workbook first - this checks the file on
+    `Error(line,col)` details (mapped to the worksheet they are in), falls back to Tableau's
+    published schema for details when Tableau hides them, then closes the instance it started. Save the workbook first - this checks the file on
     disk, not unsaved in-memory edits. Takes ~6-30 seconds and briefly shows a Tableau window.
     """
     try:

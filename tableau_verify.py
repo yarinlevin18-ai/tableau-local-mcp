@@ -1,7 +1,7 @@
-"""Open a workbook in Tableau Desktop (macOS) and report whether it loads, using Tableau's own log.
+"""Open a workbook in Tableau Desktop (macOS or Windows) and report whether it loads, using Tableau's own log.
 
 Tableau logs `Error(line,col): ...` details to ~/Documents/My Tableau Repository/Logs/log*.txt only
-when its error dialog is closed (which we cannot do without macOS assistive access). When Tableau
+when its error dialog is closed (which we cannot do without OS-level UI automation). When Tableau
 rejects a file without details, we fall back to validating against Tableau's published XSD.
 """
 from __future__ import annotations
@@ -11,23 +11,80 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 import zipfile
 
-LOG_DIR = os.path.expanduser("~/Documents/My Tableau Repository/Logs")
+IS_MAC = sys.platform == "darwin"
+IS_WINDOWS = sys.platform == "win32"
+
+
+def _log_dir() -> str:
+    """Tableau's log folder. Override with TABLEAU_LOG_DIR. On Windows the Documents folder is often
+    redirected (OneDrive), so try the usual candidates."""
+    env = os.environ.get("TABLEAU_LOG_DIR")
+    if env:
+        return env
+    home = os.path.expanduser("~")
+    cands = [os.path.join(home, "Documents", "My Tableau Repository", "Logs")]
+    if IS_WINDOWS:
+        for root in (os.environ.get("OneDrive"), os.path.join(home, "OneDrive")):
+            if root:
+                cands.append(os.path.join(root, "Documents", "My Tableau Repository", "Logs"))
+    for c in cands:
+        if os.path.isdir(c):
+            return c
+    return cands[0]
+
+
+LOG_DIR = _log_dir()
 
 
 def _find_app() -> str | None:
-    apps = sorted(glob.glob("/Applications/Tableau Desktop*.app"))
-    return apps[-1] if apps else None
+    """Path of the Tableau Desktop executable (override with TABLEAU_EXE)."""
+    env = os.environ.get("TABLEAU_EXE")
+    if env and os.path.exists(env):
+        return env
+    if IS_MAC:
+        apps = sorted(glob.glob("/Applications/Tableau Desktop*.app"))
+        return apps[-1] if apps else None
+    if IS_WINDOWS:
+        roots = [os.environ.get("ProgramFiles", r"C:\Program Files"),
+                 os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")]
+        found = []
+        for r in roots:
+            found += glob.glob(os.path.join(r, "Tableau", "Tableau *", "bin", "tableau.exe"))
+
+        def ver(p):  # newest version last
+            m = re.search(r"Tableau (\d+)\.(\d+)", p)
+            return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+        found.sort(key=ver)
+        return found[-1] if found else None
+    return None
 
 
-def _osascript(script: str, timeout: int = 10) -> str:
-    try:
-        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=timeout)
-        return (r.stdout or r.stderr).strip()
-    except Exception as e:  # noqa: BLE001
-        return f"osascript failed: {e}"
+def _launch(app: str, path: str) -> None:
+    """Start Tableau on `path`. macOS: always a fresh instance (`open -n`)."""
+    if IS_MAC:
+        subprocess.run(["open", "-n", "-a", app, path], check=False)
+    elif IS_WINDOWS:
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        subprocess.Popen([app, path], creationflags=flags, close_fds=True)
+    else:
+        raise RuntimeError("tableau_verify_workbook supports macOS and Windows only")
+
+
+def _terminate(pid: int) -> None:
+    if IS_WINDOWS:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+    else:
+        subprocess.run(["kill", str(pid)], capture_output=True)
+
+
+def _same_path(text: str, path: str) -> bool:
+    """Is `path` mentioned inside log `text`? Slash- and (on Windows) case-insensitive."""
+    norm = (lambda x: x.replace("\\", "/").lower()) if IS_WINDOWS else (lambda x: x)
+    return norm(path) in norm(text)
 
 
 def _now_ts() -> str:
@@ -58,7 +115,7 @@ def _new_rows(since_ts: str, path: str, since_epoch: float):
     for r in rows:
         v = str(r.get("v", ""))
         # The file reaches Tableau either as argv[1] (cold start) or as a FileOpen event.
-        if path in v and ("argv[1]" in v or "FileOpen event" in v):
+        if _same_path(v, path) and ("argv[1]" in v or "FileOpen event" in v):
             pid = r.get("pid")
     return pid, [r for r in rows if pid is not None and r.get("pid") == pid]
 
@@ -143,11 +200,11 @@ def verify(path: str, timeout: int = 60, close: bool = True) -> dict:
         return {"status": "error", "message": f"File not found: {path}"}
     app = _find_app()
     if not app:
-        return {"status": "error", "message": "Tableau Desktop not found in /Applications"}
+        return {"status": "error", "message": "Tableau Desktop not found (set TABLEAU_EXE to its path)"}
 
     t0 = time.time()
     since_ts = _now_ts()
-    subprocess.run(["open", "-n", "-a", app, path], check=False)
+    _launch(app, path)
 
     pid, rows = None, []
     dialog_at = None
@@ -162,7 +219,7 @@ def verify(path: str, timeout: int = 60, close: bool = True) -> dict:
         dlg = [r for r in rows if "show-detailed-error-dialog" in (str(r.get("a")) + str(r.get("v")))]
         if dlg:
             # Tableau shows a dialog. It only writes the details to its log when the dialog is
-            # closed, and macOS blocks us from closing it (no assistive access), so wait a few
+            # closed, and the OS blocks us from closing it (no UI-automation access), so wait a few
             # seconds in case details appear, then report. "Warnings occurred" = it loaded the
             # workbook but with problems; "Errors occurred" = it refused to load it.
             dialog_at = dialog_at or time.time()
@@ -183,16 +240,16 @@ def verify(path: str, timeout: int = 60, close: bool = True) -> dict:
         result["schema"] = _schema_details(path)
 
     if close and pid:
-        # Quit the instance we launched. (Cmd+W / a graceful quit is not possible while a modal
-        # error dialog is up, so just terminate it; the workbook was opened read-only by us.)
-        subprocess.run(["kill", str(pid)], capture_output=True)
-        for _ in range(5):
-            time.sleep(0.5)
-            if subprocess.run(["kill", "-0", str(pid)], capture_output=True).returncode != 0:
-                break
+        # Only terminate a Tableau process we started ourselves: its startup lines (argv[0]) appear
+        # in the log after we launched it. If the file was opened inside an already-running Tableau
+        # (possible on Windows), leave it alone so nobody's other work is lost.
+        started_by_us = any("argv[0]" in str(r.get("v", "")) for r in rows)
+        if started_by_us:
+            _terminate(pid)
+            result["closed"] = True
         else:
-            subprocess.run(["kill", "-9", str(pid)], capture_output=True)
-        result["closed"] = True
+            result["closed"] = False
+            result["note"] = "Opened inside an already-running Tableau; close that window yourself."
     return result
 
 

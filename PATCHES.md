@@ -1,4 +1,4 @@
-# Local patches (branch `yarin-patches`)
+# Patches on top of upstream tableau-local-mcp
 
 Verified against Tableau Desktop 2026.3 with `tests/run_suite.py` (17 cases, results in `tests/RESULTS.md`).
 

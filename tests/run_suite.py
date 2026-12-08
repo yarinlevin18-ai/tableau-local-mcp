@@ -9,6 +9,12 @@ passed, and Tableau reported no load errors.
 """
 import asyncio, os, shutil, sys, tempfile, time
 
+for _stream in (sys.stdout, sys.stderr):      # Windows consoles default to a legacy code page
+    try:
+        _stream.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 import server as s            # noqa: E402
@@ -143,7 +149,7 @@ async def main(src, only):
         rows.append((case.__name__, status, detail))
         icon = {"PASS": "✅", "UNSUPPORTED": "➖"}.get(status, "❌")
         print(f"{icon} {case.__name__:14} {status:16} {detail}", flush=True)
-    with open(os.path.join(HERE, "RESULTS.md"), "w") as fh:
+    with open(os.path.join(HERE, "RESULTS.md"), "w", encoding="utf-8") as fh:
         fh.write(f"# Reference suite results ({time.strftime('%Y-%m-%d %H:%M')})\n\n| case | status | detail |\n|---|---|---|\n")
         for n, st, d in rows:
             fh.write(f"| {n} | {st} | {d.replace('|', '/')} |\n")
