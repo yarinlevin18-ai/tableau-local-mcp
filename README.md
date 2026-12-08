@@ -1,317 +1,149 @@
-# Tableau Local MCP Server
+# Tableau Local MCP (patched, with verification)
 
-A [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that enables AI assistants like Claude to programmatically read, modify, and query Tableau workbook files (`.twb` and `.twbx`) on your local filesystem.
+An MCP server that lets Claude Code build and edit **Tableau workbooks** (`.twb` / `.twbx`) for you:
+worksheets, dashboards, calculated fields, filters, sorts, reference lines, KPI tiles, maps, dual-axis charts and more.
+It is the community project [`tableau-local-mcp`](https://github.com/evgenyovchar/tableau-local-mcp) plus fixes
+and a safety net so the files it writes actually open in Tableau.
 
-![Python](https://img.shields.io/badge/Python-3.10+-blue?logo=python&logoColor=white)
-![MCP](https://img.shields.io/badge/MCP-1.0+-green)
-![License](https://img.shields.io/badge/License-MIT-yellow)
-![Tools](https://img.shields.io/badge/Tools-80-purple)
+Works on **macOS and Windows**.
 
----
+> Tableau Desktop has no API. This server edits the workbook **file**; you open the saved file in Tableau to see the result.
 
-## What It Does
+## What this version adds
 
-This MCP server gives AI assistants direct access to Tableau workbook internals. Instead of manually editing XML or clicking through Tableau Desktop menus, you can ask Claude to:
+- **It checks its own work.** Before saving, every edit is validated against Tableau's published workbook schema.
+  If Tableau would reject the file, the save is refused with the exact reason instead of writing a broken workbook.
+- **`tableau_verify_workbook` (new tool).** Opens a saved workbook in Tableau Desktop, reads Tableau's own log,
+  and tells Claude whether it loaded cleanly.
+- **It won't overwrite your work.** If you changed and saved the workbook in Tableau after Claude loaded it,
+  Claude's next save is refused instead of silently erasing your changes (override with `force=true`).
+- **Many tools fixed.** KPI tiles, filled-state maps, calculated fields, sets/bins/groups, filters, sorts,
+  reference lines, dual-axis combo charts, duplicated sheets, titles and axis styles.
+  See [PATCHES.md](PATCHES.md) for the list.
 
-- **Inspect** workbook structure, fields, calculated fields, parameters, sets, worksheets, and dashboards.
-- **Create** worksheets, dashboards, calculated fields, parameters, sets, groups, bins, aliases, and folders.
-- **Modify** connections, parameter values, field formatting, worksheet encodings, dashboard layouts, and filters.
-- **Query** embedded Hyper extract data using SQL.
-- **Save** with automatic backup creation.
+Tested with **Tableau Desktop 2026.3**: 17 feature workbooks are built and each is loaded in real Tableau
+(see [tests/RESULTS.md](tests/RESULTS.md)). Rendering was not checked visually, only that Tableau loads the files
+without errors or warnings.
 
-All 80 tools work on both `.twb` (plain XML) and `.twbx` (packaged ZIP) formats.
+> **Platform status:** everything was run end-to-end on **macOS**. The **Windows** support (installing, editing
+> workbooks, saving, schema checks) uses the same code. The only Windows-specific part is how
+> `tableau_verify_workbook` finds, starts and closes Tableau; that logic is covered by a simulated test
+> (`tests/test_windows_logic.py`) but **has not been run against a real Windows Tableau yet**.
+> If it misbehaves for you, see Troubleshooting and please report what you saw.
 
----
+## Requirements
 
-## Tools Overview
+| | macOS | Windows |
+|---|---|---|
+| Python | 3.10+ (`python3`) | 3.10+ from python.org (tick "Add Python to PATH"), command `py -3` |
+| Claude Code | `claude` command | `claude` command (PowerShell or cmd) |
+| Tableau Desktop | for opening results and `tableau_verify_workbook` | same |
 
-This MCP Server provides an extensive set of 80 tools categorized by their function:
+The editing tools are plain file edits; Tableau Desktop is only needed to look at results and to use the verify tool.
 
-| Category | Description |
-|----------|-------------|
-| **Structure & Metadata** | Read workbook structure, list fields, describe worksheets and dashboards. |
-| **Calculated Fields** | Add, list, and remove calculated fields with Tableau formulas. |
-| **Parameters** | Add, modify, list, and remove workbook parameters (range/list/all). |
-| **Sets, Groups & Bins** | Create manual/Top N sets, custom dimension groups, and numeric bin fields. |
-| **Formatting & Organization** | Set number/date formats, add aliases, organize folders, hide fields. |
-| **Worksheets & Dashboards** | Create, rename, duplicate, modify, and remove sheets/dashboards. |
-| **Visual Encodings & Axes** | Manage shelves, rows/cols, reference lines, annotations, tooltip texts, axes ranges. |
-| **Filters & Actions** | Add/remove datasource, worksheet, or dashboard filters and interactive actions. |
-| **Hyper Data Query** | Run SQL against extracts, list tables, and describe schema data types. |
+## Install
 
-<details>
-<summary><strong>Full Tool List (80 tools)</strong></summary>
-
-### Metadata & Inspection Tools
-- `tableau_read_workbook_structure`: Parse and display the full structure of a Tableau Workbook (.twb or .twbx) file.
-- `tableau_list_fields`: List all fields (columns) in a specific datasource of a Tableau workbook.
-- `tableau_list_worksheets`: List all worksheets in a workbook with basic info (name, mark type, datasource).
-- `tableau_list_dashboards`: List all dashboards in a workbook with size and zone info.
-- `tableau_analyze_visuals`: Analyze the visual configuration of worksheets and dashboards in a Tableau workbook.
-- `tableau_get_field_dependencies`: Analyze where a specific field is used across the entire workbook.
-- `tableau_list_tooltips`: Extract and display tooltip configurations for all worksheets.
-
-### Calculated Fields & Parameters
-- `tableau_list_calculated_fields`: List all calculated fields and their formulas in a datasource.
-- `tableau_add_calculated_field`: Add a new calculated field to a datasource in a Tableau workbook.
-- `tableau_remove_calculated_field`: Remove a calculated field from a datasource.
-- `tableau_list_parameters`: List all parameters defined in a Tableau workbook with their values and types.
-- `tableau_add_parameter`: Add a new parameter to a Tableau workbook.
-- `tableau_modify_parameter`: Modify an existing parameter's value, range, or allowed values.
-- `tableau_remove_parameter`: Remove a parameter from a Tableau workbook.
-- `tableau_add_table_calculation`: Add a table calculation to a worksheet.
-
-### Sets, Groups, and Bins
-- `tableau_list_sets`: List all sets defined in a datasource.
-- `tableau_add_set`: Add a set to a datasource in a Tableau workbook.
-- `tableau_remove_set`: Remove a set from a datasource.
-- `tableau_add_group`: Add a custom group to a datasource (combines dimension values into named groups).
-- `tableau_add_bin`: Add a bin field to a datasource (groups numeric values into ranges).
-
-### Organization & Formatting
-- `tableau_format_field`: Set the number or date format on a field in a datasource.
-- `tableau_add_alias`: Add aliases (renamed display values) to a dimension field.
-- `tableau_organize_folders`: Create or update a folder in a datasource to organize fields.
-- `tableau_hide_field`: Hide or unhide a field in the data pane.
-- `tableau_set_field_description`: Set or update the description/comment on a field.
-- `tableau_set_default_aggregation`: Set the default aggregation for a measure field.
-- `tableau_convert_field_role`: Convert a field between dimension and measure roles.
-- `tableau_set_geo_role`: Assign geographic roles to fields.
-
-### Filters & Actions
-- `tableau_list_filters`: List all filters across worksheets and datasources in a workbook.
-- `tableau_add_datasource_filter`: Add a pre-filter at the datasource level.
-- `tableau_remove_datasource_filter`: Remove a datasource-level filter.
-- `tableau_add_worksheet_filter`: Add a categorical or quantitative filter to a worksheet.
-- `tableau_add_relative_date_filter`: Add a relative date filter to a worksheet.
-- `tableau_remove_worksheet_filter`: Remove a filter from a worksheet.
-- `tableau_add_dashboard_filter`: Add a quick filter card to a dashboard.
-- `tableau_list_actions`: List all actions in a Tableau workbook with full details.
-- `tableau_add_action`: Add a filter, highlight, or URL action to a dashboard.
-- `tableau_remove_action`: Remove an action from the workbook by name.
-
-### Worksheets & Encodings
-- `tableau_create_worksheet`: Create a new worksheet in a Tableau workbook.
-- `tableau_duplicate_worksheet`: Clone an existing worksheet to create a copy.
-- `tableau_rename_worksheet`: Rename a worksheet and update all references throughout the workbook.
-- `tableau_remove_worksheet`: Remove a worksheet and clean up all references.
-- `tableau_modify_worksheet`: Edit worksheet marks and visual configurations.
-- `tableau_add_encoding`: Assign fields to visual shelves (Color, Size, Label, Detail, Tooltip).
-- `tableau_remove_encoding`: Remove a field from a worksheet encoding shelf.
-- `tableau_set_mark_type`: Change the mark type of a worksheet (Bar, Line, Area, etc).
-- `tableau_swap_rows_cols`: Swap the Rows and Columns shelves on a worksheet.
-- `tableau_reorder_shelves`: Reorder fields on specific shelves.
-- `tableau_add_sort`: Add sorting to a worksheet field.
-- `tableau_remove_sort`: Remove a sort from a worksheet.
-- `tableau_add_totals`: Add Grand Totals to a worksheet.
-- `tableau_set_color_palette`: Apply a custom color palette.
-- `tableau_create_combo_chart`: Create a dual-axis combo chart.
-
-### Design, Axes & Annotations
-- `tableau_set_axis`: Configure axis properties: title, range, gridlines, etc.
-- `tableau_add_reference_line`: Add reference lines to continuous axes.
-- `tableau_remove_reference_line`: Remove a reference line from a worksheet.
-- `tableau_add_annotation`: Add a text annotation to a worksheet.
-- `tableau_remove_annotation`: Remove annotations from a worksheet.
-- `tableau_set_tooltip`: Set or replace customized tooltip text on a worksheet.
-- `tableau_set_worksheet_title`: Set or hide a worksheet title with custom formatted text.
-- `tableau_set_worksheet_format`: Format worksheet fonts, shading, lines.
-- `tableau_apply_theme`: Apply a comprehensive visual theme across worksheets.
-- `tableau_set_worksheet_size`: Set the worksheet size/fit mode.
-- `tableau_set_legend`: Show or hide a legend.
-
-### Dashboards & Layouts
-- `tableau_create_dashboard`: Create a new dashboard.
-- `tableau_rename_dashboard`: Rename a dashboard and update references.
-- `tableau_remove_dashboard`: Remove a dashboard from the workbook.
-- `tableau_modify_dashboard`: Edit dashboard layout configuration.
-- `tableau_add_dashboard_object`: Add objects (text, image, web page) to a dashboard.
-- `tableau_add_dashboard_container`: Add horizontal/vertical layout containers.
-- `tableau_build_layout_tree`: Rebuild a dashboard's layout using a hierarchical tree.
-- `tableau_set_dashboard_layout`: Reposition or resize a zone in a dashboard.
-- `tableau_set_dashboard_size`: Set the dashboard size constraints.
-
-### Connection & Save Tools
-- `tableau_modify_connection`: Modify the connection details of a datasource.
-- `tableau_set_datasource_caption`: Set or update the display name of a datasource.
-- `tableau_list_custom_sql`: Extract and display all Custom SQL queries.
-- `tableau_save_workbook`: Save a modified workbook back to disk.
-
-### Hyper Data Query Tools
-- `tableau_list_hyper_tables`: List all tables and schemas in a .hyper extract file.
-- `tableau_describe_hyper_table`: Show column names, data types, and nullability for a table.
-- `tableau_query_hyper`: Run a SQL query against a Tableau Hyper extract file.
-
-</details>
-
----
-
-## Prerequisites
-
-- **Python 3.10+**
-- **Tableau Hyper API** — requires a compatible OS (macOS, Windows, or Linux x86_64)
-- **Claude Desktop** (or any MCP-compatible client)
-
----
-
-## Installation
-
-### 1. Clone the repository
+### macOS (Terminal)
 
 ```bash
-git clone https://github.com/Evgenzh2007/tableau-local-mcp.git
-cd tableau-local-mcp
+cd tableau-local-mcp                       # the unzipped folder
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+claude mcp add --scope user tableau-local -- "$PWD/.venv/bin/python" "$PWD/server.py"
+claude mcp list                            # tableau-local should show as connected
 ```
 
-### 2. Create a virtual environment (recommended)
+### Windows (PowerShell)
+
+```powershell
+cd tableau-local-mcp                       # the unzipped folder
+py -3 -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
+claude mcp add --scope user tableau-local -- "$PWD\.venv\Scripts\python.exe" "$PWD\server.py"
+claude mcp list                            # tableau-local should show as connected
+```
+(In cmd.exe use `%CD%` instead of `$PWD`. If PowerShell blocks scripts you don't need to activate the venv; the
+commands above call the venv's Python directly.)
+
+If you change the code later, restart the server: in Claude Code run `/mcp` and choose **Reconnect**
+for `tableau-local` (the server only reads its code when it starts).
+
+### Optional settings (environment variables)
+
+Only needed if auto-detection fails. Pass them when registering, for example
+`claude mcp add --scope user -e TABLEAU_EXE="C:\Program Files\Tableau\Tableau 2026.3\bin\tableau.exe" tableau-local -- ...`
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `TABLEAU_EXE` | Tableau Desktop executable (Windows: `...\bin\tableau.exe`; macOS: the `.app`) | newest install found in `C:\Program Files\Tableau\Tableau *\bin` (Windows) or `/Applications/Tableau Desktop*.app` (macOS) |
+| `TABLEAU_LOG_DIR` | Folder with Tableau's `log.txt` | `Documents\My Tableau Repository\Logs` (also checks a OneDrive-redirected Documents on Windows) |
+
+### First-time check (optional but recommended)
+
+macOS shown; on Windows use `.\.venv\Scripts\python` and backslash paths.
 
 ```bash
-python3 -m venv venv
-source venv/bin/activate  # macOS/Linux
-# or: venv\Scripts\activate  # Windows
+# Safety checks (no Tableau needed)
+.venv/bin/python tests/test_stale.py /path/to/Superstore-sample.twbx
+.venv/bin/python tests/test_windows_logic.py
+
+# Full test: builds 17 workbooks and opens each in Tableau Desktop (~3 minutes).
+# Tableau windows will open and close by themselves; don't use Tableau meanwhile.
+.venv/bin/python tests/run_suite.py /path/to/Superstore-sample.twbx
 ```
+Use the **Superstore** sample workbook that ships with Tableau Desktop.
+Expected result: `17/17 passed (1 unsupported)`.
 
-### 3. Install dependencies
+## Using it
 
-```bash
-pip install -r requirements.txt
-```
+Start Claude Code and ask in plain language, giving the path of a workbook, for example:
 
-### 4. Verify installation
+> Open `~/Documents/Superstore.twbx`, add a sheet with sales by category as bars sorted high to low,
+> filtered to West and East, with an average line. Put it on a dashboard called "Overview", save it as
+> `~/Desktop/overview.twbx`, then verify it loads in Tableau.
 
-```bash
-python server.py
-# Should start the MCP server via stdio (will wait for input from an MCP client)
-```
+Windows paths work too (`C:\Users\you\Documents\Superstore.twbx`). Workbook, sheet and field names in other
+languages (e.g. Hebrew) are fine; the server reads and writes UTF-8.
 
----
+Good to know:
 
-## Configuration
+1. Claude edits the workbook **in memory** and writes it when it calls `tableau_save_workbook`.
+   Always work on a **copy** of an important workbook, or save to a new name with `output_path`.
+2. After saving, ask Claude to run **`tableau_verify_workbook`** on the saved file, or just open it in Tableau.
+3. If you edit the workbook in Tableau too, **close or re-open it in Claude's session** between edits.
+   The server detects the change and refuses to overwrite it.
 
-### Claude Desktop
+## Limitations
 
-Add the server to your Claude Desktop configuration file:
+- **Grand totals** (`tableau_add_totals`) are not supported. Tableau's file format for them is unknown,
+  and the previous implementation produced files Tableau rejected. Turn them on in Tableau instead
+  (Analysis > Totals).
+- `tableau_verify_workbook` starts its own Tableau instance and closes it again, but **only an instance it started
+  itself**. If Tableau (Windows) opens the file inside a Tableau that was already running, it leaves that one alone
+  and says so. Tableau shows an error dialog for files it rejects, and the OS prevents scripts from closing that
+  dialog, so for rejected files the exact error comes from the offline schema check instead.
+- Only tested on Tableau 2026.3 and the Superstore sample. Other versions may differ; the bundled schema is `2026.3`.
+  To update it, replace the files in `schema/` with a newer version from the
+  [Tableau schemas repo](https://github.com/tableau/tableau-document-schemas).
+- Linux: the editing tools work; `tableau_verify_workbook` reports that it is unsupported (Tableau Desktop has no Linux version).
 
-**macOS**: `~/Library/Application Support/Claude/claude_desktop_config.json`  
-**Windows**: `%APPDATA%\Claude\claude_desktop_config.json`
+## Troubleshooting
 
-```json
-{
-  "mcpServers": {
-    "tableau_local": {
-      "command": "python",
-      "args": ["/absolute/path/to/tableau-local-mcp/server.py"],
-      "env": {}
-    }
-  }
-}
-```
+| Symptom | Fix |
+|---|---|
+| `claude mcp list` shows `tableau-local` failed | Run the server by hand (`.venv/bin/python server.py` / `.\.venv\Scripts\python server.py`) and read the error. Usually a dependency is missing (re-run the pip step) or `mcp` 2.x was installed (`requirements.txt` pins `mcp<2`). |
+| Claude doesn't see the new tools | `/mcp` > Reconnect, or restart Claude Code. |
+| Save says "the file changed on disk" | You (or Tableau) changed the file after Claude loaded it. Save to a different `output_path`, re-open it, or tell Claude to use `force=true`. |
+| Save says "not saved - Tableau would reject this workbook" | Working as intended. The message names the problem; tell Claude to fix that part. |
+| Verify: "Tableau Desktop not found" | Set `TABLEAU_EXE` (see above). |
+| Verify: "No load result within the timeout" | Tableau may be slow, blocked on a dialog, or the log folder differs. Close stray Tableau windows, check `TABLEAU_LOG_DIR`, or raise the timeout. |
+| Verify says it "opened inside an already-running Tableau" | Expected on Windows when Tableau is already open. The result is still valid; close that Tableau window yourself. |
+| macOS asks to let Terminal control "System Events" | Not needed any more; you can decline. |
 
-> **Tip**: If using a virtual environment, point `command` to the venv's Python:
-> ```json
-> "command": "/absolute/path/to/tableau-local-mcp/venv/bin/python"
-> ```
+## Credits and licenses
 
-After saving, **restart Claude Desktop** to pick up the new server.
-
----
-
-## Usage Examples
-
-Once configured, you can interact with Tableau workbooks through natural language in Claude:
-
-### Explore a workbook
-> "Read the structure of my Superstore workbook at ~/Documents/My Tableau Repository/Workbooks/Superstore.twbx"
-
-### Add a calculated field
-> "Add a Profit Margin calculated field using the formula [Profit] / [Sales] to the Superstore workbook"
-
-### Create a visualization
-> "Create a new worksheet called 'Sales Trend'. Add Order Date (Month) to Columns and Sales to Rows. Change mark type to Line."
-
-### Build a dashboard
-> "Create a dashboard named 'Overview'. Add the 'Sales Trend' and 'Regional Profit' worksheets side-by-side using horizontal container."
-
-### Query extract data
-> "How many orders are there per category? Query the Hyper extract in Superstore.twbx"
-
-### Batch modifications
-> "Add a Region Groups group that maps states to Northeast, Southeast, West Coast, and Midwest — then add a Sales bin at $500 intervals — then format Profit as currency — then save"
-
----
-
-## How It Works
-
-```
-Claude Desktop ←→ MCP Protocol (stdio) ←→ server.py
-                                              │
-                                    ┌─────────┼─────────┐
-                                    │         │         │
-                                  lxml    Hyper API   Python
-                                    │         │       stdlib
-                              .twb/.twbx   .hyper    zipfile
-                              XML editing  SQL query  archive
-```
-
-- **XML Modification**: Uses `lxml` to parse and modify Tableau's XML structure inside `.twb` files. Handles the specific XML schema requirements for each element type.
-- **TWBX Support**: Automatically extracts `.twb` from `.twbx` ZIP archives for editing, and properly re-zips when saving.
-- **Hyper Queries**: Uses the official Tableau Hyper API to run SQL queries against embedded `.hyper` extract files.
-- **Backup Safety**: Creates timestamped `.bak` files before overwriting any workbook.
-
----
-
-## Important Notes
-
-- **Save workflow**: All modification tools operate in memory. Call `tableau_save_workbook` to persist changes to disk.
-- **Datasource auto-selection**: If a workbook has only one datasource, it's automatically selected. Otherwise, the tool prompts you to specify which one.
-- **Absolute paths required**: All tools expect absolute file paths to workbook files.
-- **Backup by default**: `tableau_save_workbook` creates a `.bak` backup before overwriting. Disable with `create_backup: false`.
-
----
-
-## Project Structure
-
-```
-tableau-local-mcp/
-├── server.py           # MCP server with all 80 tools
-├── requirements.txt    # Python dependencies
-├── README.md           # This file
-├── LICENSE             # MIT License
-└── .gitignore          # Python/OS gitignore
-```
-
----
-
-## Tech Stack
-
-- **Python 3.10+** — server runtime
-- **[MCP SDK](https://github.com/modelcontextprotocol/python-sdk)** (`mcp`) — Model Context Protocol framework
-- **[lxml](https://lxml.de/)** — fast XML parsing and manipulation
-- **[Tableau Hyper API](https://help.tableau.com/current/api/hyper_api/en-us/index.html)** — SQL queries on `.hyper` extract files
-- **[Pydantic](https://docs.pydantic.dev/)** — input validation and schema definitions
-
----
-
-## Contributing
-
-Contributions are welcome! Please:
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/my-feature`)
-3. Commit your changes (`git commit -m 'Add my feature'`)
-4. Push to the branch (`git push origin feature/my-feature`)
-5. Open a Pull Request
-
----
-
-## License
-
-This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
-
----
-
-## Acknowledgments
-
-- [Anthropic](https://www.anthropic.com/) for Claude and the MCP protocol
-- [Tableau](https://www.tableau.com/) for the Hyper API
-- Built with assistance from Claude
+- Upstream server: **tableau-local-mcp** by Evgeny Ovchar (MIT, see `LICENSE`). Its original README is `README-upstream.md`.
+- Tableau workbook schema in `schema/`: **tableau-document-schemas**, Copyright Salesforce, Inc.,
+  Apache License 2.0 (see `schema/LICENSE-Apache-2.0.txt`).
+  `schema/user_stub.xsd` is a small stub for the schema's `user:` namespace, and `schema/xml.xsd` is the W3C `xml:` schema.
+- Tableau is a trademark of Salesforce, Inc. This project is not affiliated with or endorsed by Salesforce or Tableau.
