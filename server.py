@@ -72,6 +72,7 @@ mcp = FastMCP("tableau_local_mcp")
 
 import wb_guard  # stale-file protection, mark classes, pre-save validation
 import tableau_verify  # open in Tableau Desktop + read its load log
+import safety  # output_path and read-only SQL guards
 
 # =============================================================================
 # Input Models (Pydantic v2)
@@ -195,7 +196,8 @@ class SaveWorkbookInput(BaseModel):
     filepath: str = Field(..., description="Absolute path to the .twb file to save", min_length=1)
     output_path: Optional[str] = Field(
         default=None,
-        description="Optional output path. If omitted, overwrites the original (after creating a backup).",
+        description="Optional output path (.twb or .twbx) inside the input workbook's folder, or inside "
+                    "TABLEAU_ALLOWED_DIR if that is set. If omitted, overwrites the original (after creating a backup).",
     )
     create_backup: bool = Field(default=True, description="Whether to create a .bak backup before overwriting")
     force: bool = Field(
@@ -1177,7 +1179,13 @@ async def tableau_save_workbook(params: SaveWorkbookInput) -> str:
                 "Use a read or modify tool first, then call save."
             )
 
-        output = os.path.expanduser(params.output_path) if params.output_path else filepath
+        if params.output_path:
+            try:
+                output = safety.check_output_path(filepath, params.output_path)
+            except ValueError as e:
+                return f"Error: not saved - {e}"
+        else:
+            output = filepath
 
         # Safety checks (skipped with force=true)
         if not params.force:
@@ -2363,8 +2371,9 @@ async def tableau_describe_hyper_table(params: HyperTableInput) -> str:
 async def tableau_query_hyper(params: HyperQueryInput) -> str:
     """Run a SQL query against a Tableau Hyper extract file and return results.
 
-    Supports full SQL including SELECT, WHERE, GROUP BY, ORDER BY, JOINs,
-    aggregations (SUM, COUNT, AVG, MIN, MAX), and subqueries.
+    Supports read-only SQL: one SELECT or WITH statement with WHERE, GROUP BY,
+    ORDER BY, JOINs, aggregations (SUM, COUNT, AVG, MIN, MAX), and subqueries.
+    Chained statements, DML/DDL and external() are refused.
 
     Use double-quoted identifiers for table and column names. The default
     table in Tableau extracts is usually "Extract"."Extract".
@@ -2386,11 +2395,17 @@ async def tableau_query_hyper(params: HyperQueryInput) -> str:
     try:
         hyper_path = _resolve_hyper_path(params.filepath)
 
-        # Add LIMIT if not present in the query (safety measure)
-        sql = params.sql.strip().rstrip(";")
+        # Only a single read-only SELECT/WITH statement may run
+        try:
+            sql = safety.check_read_only_sql(params.sql)
+        except ValueError as e:
+            return f"Error: query refused - {e}"
+
+        # Add LIMIT if not present in the query (safety measure). On its own line so a
+        # trailing -- comment cannot swallow it.
         sql_upper = sql.upper()
         if "LIMIT" not in sql_upper:
-            sql = f"{sql} LIMIT {params.limit}"
+            sql = f"{sql}\nLIMIT {params.limit}"
 
         with _get_hyper_process() as hyper:
             with Connection(endpoint=hyper.endpoint, database=hyper_path) as conn:

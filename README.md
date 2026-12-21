@@ -77,6 +77,7 @@ Only needed if auto-detection fails. Pass them when registering, for example
 |---|---|---|
 | `TABLEAU_EXE` | Tableau Desktop executable (Windows: `...\bin\tableau.exe`; macOS: the `.app`) | newest install found in `C:\Program Files\Tableau\Tableau *\bin` (Windows) or `/Applications/Tableau Desktop*.app` (macOS) |
 | `TABLEAU_LOG_DIR` | Folder with Tableau's `log.txt` | `Documents\My Tableau Repository\Logs` (also checks a OneDrive-redirected Documents on Windows) |
+| `TABLEAU_ALLOWED_DIR` | Extra folder that `tableau_save_workbook` may write an `output_path` into | none: `output_path` must be a `.twb`/`.twbx` inside the input workbook's folder |
 
 ### First-time check (optional but recommended)
 
