@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v2.json
+language: en-US
+reviews:
+  profile: assertive
+  high_level_summary: true
+  auto_review:
+    enabled: true
+    drafts: false
+  tools:
+    gitleaks:
+      enabled: true
+    trufflehog:
+      enabled: true
+  path_instructions:
+    - path: "**/*"
+      instructions: >-
+        Review with a security focus. Flag any committed secret, API key,
+        token, password or private key. Flag a missing or weak auth check
+        on any route, server action or handler, and any user id taken from
+        the request body, headers or query instead of a verified session.
+    - path: "**/*.py"
+      instructions: >-
+        Flag path traversal, unchecked file writes, shell or subprocess
+        calls built from input, SQL built from strings, and SSRF.
