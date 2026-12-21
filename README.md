@@ -1,5 +1,10 @@
 # Tableau Local MCP (patched, with verification)
 
+> Patched and maintained by **Yarin Levin** · [yarinlevin.site](https://yarinlevin.site)
+
+<!-- Demo GIF: save it as docs/demo.gif, then remove the comment markers on the next line. -->
+<!-- ![Demo](docs/demo.gif) -->
+
 An MCP server that lets Claude Code build and edit **Tableau workbooks** (`.twb` / `.twbx`) for you:
 worksheets, dashboards, calculated fields, filters, sorts, reference lines, KPI tiles, maps, dual-axis charts and more.
 It is the community project [`tableau-local-mcp`](https://github.com/evgenyovchar/tableau-local-mcp) plus fixes
