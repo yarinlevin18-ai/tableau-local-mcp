@@ -1,0 +1,260 @@
+"""Security and data-safety checks on the real server code. Needs the packages in requirements.txt,
+not Tableau.   .venv/bin/python -m pytest tests/test_security.py
+"""
+import asyncio, os, sys, time, zipfile
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import safety
+import schema_check
+import server as s
+import tableau_verify
+import wb_guard
+
+TWB = (
+    "<?xml version='1.0' encoding='utf-8'?>\n"
+    "<workbook version='18.1' source-build='2026.3.0 (20263.26.0000.0000)' source-platform='mac' "
+    "xmlns:user='http://www.tableausoftware.com/xml/user'>"
+    "<datasources><datasource caption='D' inline='true' name='federated.1' version='18.1'>"
+    "<connection class='federated'/>"
+    "<column caption='Sales' datatype='real' name='[Sales]' role='measure' type='quantitative'/>"
+    "<column caption='Category' datatype='string' name='[Category]' role='dimension' type='nominal'/>"
+    "</datasource></datasources>"
+    "<worksheets><worksheet name='{sheet}'><table><view><datasources/><aggregation value='true'/></view>"
+    "<style/><panes><pane><view><breakdown value='auto'/></view><mark class='Automatic'/></pane></panes>"
+    "<rows/><cols/></table></worksheet></worksheets></workbook>"
+)
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def twb(path, sheet="Sheet"):
+    path.write_text(TWB.format(sheet=sheet), encoding="utf-8")
+    return str(path)
+
+
+def twbx(path, sheet="Sheet", inner="book.twb", files=()):
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("Data/", b"")
+        z.writestr(inner, TWB.format(sheet=sheet))
+        for name, data in files:
+            z.writestr(name, data)
+    return str(path)
+
+
+def sheets(path):
+    return run(s.tableau_list_worksheets(s.ListWorksheetsInput(filepath=path)))
+
+
+def edit(path, title="Edited"):
+    name = s._parse_workbook(path).getroot().find("worksheets/worksheet").get("name")
+    r = run(s.tableau_set_worksheet_title(s.SetWorksheetTitleInput(filepath=path, worksheet_name=name, title_text=title)))
+    assert r.startswith("✅"), r
+
+
+def save(path, **kw):
+    return run(s.tableau_save_workbook(s.SaveWorkbookInput(filepath=path, **kw)))
+
+
+# ---- XML -------------------------------------------------------------------------------------
+@pytest.mark.parametrize("dtd, body", [
+    ("<!ENTITY e SYSTEM 'file://{secret}'>", "&e;"),
+    ("<!ENTITY e 'inline'>", "&e;"),
+    ("<!ENTITY % p SYSTEM 'file://{secret}'> %p;", ""),
+    ("<!ENTITY a 'aaaaaaaaaa'><!ENTITY b '&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;'><!ENTITY e '&b;&b;&b;&b;&b;&b;'>", "&e;"),
+])
+def test_doctype_is_refused(tmp_path, dtd, body):
+    secret = tmp_path / "secret.txt"; secret.write_text("CANARY")
+    f = tmp_path / "x.twb"
+    f.write_text(f"<!DOCTYPE w [{dtd.format(secret=secret)}]><workbook><worksheet name='a'>{body}</worksheet></workbook>")
+    r = sheets(str(f))
+    assert r.startswith("Error") and "CANARY" not in r
+
+
+# ---- .twbx archives --------------------------------------------------------------------------
+@pytest.mark.parametrize("style", ["absolute", "dotdot", "backslash"])
+@pytest.mark.parametrize("ext", [".twb", ".hyper"])
+def test_archive_names_never_reach_the_disk(tmp_path, style, ext):
+    victim = tmp_path / f"private{ext}"
+    victim.write_text(TWB.format(sheet="PRIVATE"))
+    name = {"absolute": str(victim), "dotdot": "../" * 20 + str(victim).lstrip("/"),
+            "backslash": "..\\..\\private" + ext}[style]
+    if ext == ".twb":
+        r = sheets(twbx(tmp_path / "evil.twbx", inner=name))
+        assert r.startswith("Error") and "PRIVATE" not in r
+    else:
+        p = twbx(tmp_path / "evil.twbx", files=[(name, b"x")])
+        with pytest.raises(ValueError, match="unsafe entry name"):
+            s._resolve_hyper_path(p)
+
+
+def test_oversized_xml_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(safety, "MAX_TWB_BYTES", 100)
+    assert "too large" in sheets(twbx(tmp_path / "big.twbx"))
+    assert "too large" in sheets(twb(tmp_path / "big.twb"))
+
+
+def test_extract_that_would_fill_the_disk_is_refused(tmp_path, monkeypatch):
+    p = twbx(tmp_path / "a.twbx", files=[("Data/x.hyper", b"0" * 1000)])
+    monkeypatch.setattr(safety, "MIN_FREE_BYTES", 1 << 62)
+    with pytest.raises(ValueError, match="disk space"):
+        s._resolve_hyper_path(p)
+    assert not [d for d in s._temp_dirs if "tableau_hyper_" in d and os.listdir(d) == []]
+
+
+def test_two_workbooks_in_one_archive_are_refused(tmp_path):
+    p = twbx(tmp_path / "two.twbx", files=[("other.twb", TWB.format(sheet="Hidden"))])
+    assert "exactly one .twb" in sheets(p)
+    p = twbx(tmp_path / "finder.twbx", files=[("__MACOSX/._book.twb", b"junk")])
+    assert "**Sheet**" in sheets(p)
+
+
+def test_only_workbooks_are_parsed(tmp_path):
+    f = tmp_path / "config.xml"; f.write_text("<workbook><worksheet name='a'/></workbook>")
+    assert "must be a .twb or .twbx" in sheets(str(f))
+
+
+def test_extract_is_read_again_after_the_workbook_changes(tmp_path):
+    p = twbx(tmp_path / "a.twbx", files=[("Data/x.hyper", b"OLD")])
+    first = s._resolve_hyper_path(p)
+    assert open(first, "rb").read() == b"OLD" and s._resolve_hyper_path(p) == first
+    time.sleep(0.02); twbx(tmp_path / "a.twbx", files=[("Data/x.hyper", b"NEW")])
+    second = s._resolve_hyper_path(p)
+    assert open(second, "rb").read() == b"NEW" and not os.path.exists(first)
+    s._remove_temp_dirs()
+    assert not os.path.exists(second)
+
+
+# ---- saving ----------------------------------------------------------------------------------
+def test_saved_twbx_is_complete(tmp_path):
+    p = twbx(tmp_path / "a.twbx", files=[("Data/x.hyper", os.urandom(3_000_000)), ("Image/i.png", b"PNG")])
+    before = {i.filename: i.CRC for i in zipfile.ZipFile(p).infolist() if i.filename != "book.twb"}
+    os.chmod(p, 0o640); edit(p)
+    assert save(p).startswith("Workbook saved")
+    z = zipfile.ZipFile(p)
+    assert z.testzip() is None and {i.filename: i.CRC for i in z.infolist() if i.filename != "book.twb"} == before
+    assert b"Edited" in z.read("book.twb")
+    if os.name == "posix":
+        assert os.stat(p).st_mode & 0o777 == 0o640
+    assert sorted(f.suffix for f in tmp_path.iterdir()) == [".bak", ".twbx"]
+
+
+def test_saving_over_another_workbook_keeps_the_edited_workbooks_data(tmp_path):
+    a = twbx(tmp_path / "a.twbx", "A", files=[("Data/x.csv", b"DATA-OF-A")])
+    b = twbx(tmp_path / "b.twbx", "B", files=[("Data/x.csv", b"DATA-OF-B"), ("Data/only-b.csv", b"B")])
+    edit(a)
+    r = save(a, output_path=b)
+    assert r.startswith("Workbook saved") and "Backup created" in r
+    z = zipfile.ZipFile(b)
+    assert z.read("Data/x.csv") == b"DATA-OF-A" and "Data/only-b.csv" not in z.namelist()
+    backup = next(tmp_path.glob("b.twbx.*.bak"))
+    assert zipfile.ZipFile(backup).read("Data/x.csv") == b"DATA-OF-B"
+
+
+def test_another_workbook_is_not_replaced_without_a_backup(tmp_path):
+    a, b = twb(tmp_path / "a.twb", "A"), twb(tmp_path / "b.twb", "MINE")
+    edit(a)
+    assert "different workbook" in save(a, output_path=b, create_backup=False)
+    assert "MINE" in open(b).read()
+    assert save(a, output_path=b, create_backup=False, force=True).startswith("Workbook saved")
+    assert "MINE" in next(tmp_path.glob("b.twb.*.bak")).read_text()
+
+
+@pytest.mark.parametrize("via", ["output_path", "symlinked folder", "dotted path"])
+def test_manual_changes_are_never_overwritten_silently(tmp_path, via):
+    real = tmp_path / "real"; real.mkdir()
+    folder = real
+    if via == "symlinked folder":          # what /tmp and /var are on macOS
+        folder = tmp_path / "link"
+        try:
+            folder.symlink_to(real, target_is_directory=True)
+        except OSError:
+            pytest.skip("no symlinks here")
+    p = twb(folder / "w.twb", "One")
+    edit(p)
+    time.sleep(0.02); twb(real / "w.twb", "MY-MANUAL-WORK")
+    out = os.path.join(str(folder), "..", folder.name, "w.twb") if via == "dotted path" else p
+    assert "changed on disk" in save(p, output_path=out)
+    assert "MY-MANUAL-WORK" in open(p).read()
+    # force=true may replace it, but never without keeping a copy and saying so
+    r = save(p, output_path=out, create_backup=False, force=True)
+    assert r.startswith("Workbook saved") and "replaced changes" in r
+    assert any("MY-MANUAL-WORK" in b.read_text() for b in real.glob("*.bak"))
+
+
+def test_change_during_the_checks_is_noticed(tmp_path, monkeypatch):
+    p = twb(tmp_path / "w.twb"); edit(p)
+    check = wb_guard.validate_tree
+
+    def slow(*a):
+        r = check(*a); time.sleep(0.02); twb(tmp_path / "w.twb", "MY-MANUAL-WORK"); return r
+    monkeypatch.setattr(wb_guard, "validate_tree", slow)
+    assert "changed on disk" in save(p) and "MY-MANUAL-WORK" in open(p).read()
+
+
+def test_failed_write_leaves_the_original(tmp_path, monkeypatch):
+    p = twbx(tmp_path / "a.twbx", files=[("Data/x.csv", b"1")]); before = open(p, "rb").read(); edit(p)
+    monkeypatch.setattr(safety, "copy_member", lambda *a: 1 / 0)
+    assert save(p, create_backup=False).startswith("Error saving workbook")
+    assert open(p, "rb").read() == before and [f.name for f in tmp_path.iterdir()] == ["a.twbx"]
+
+
+def test_backups_do_not_overwrite_each_other(tmp_path):
+    p = twb(tmp_path / "w.twb", "One")
+    assert len({s._backup(p) for _ in range(4)}) == 4
+
+
+def test_twb_is_not_written_into_a_twbx_name(tmp_path):
+    p = twb(tmp_path / "a.twb"); edit(p)
+    assert "can't be saved as a .twbx" in save(p, output_path=str(tmp_path / "b.twbx"))
+
+
+# ---- the check against Tableau's rules ---------------------------------------------------------
+def test_invalid_workbook_is_not_saved(tmp_path):
+    p = twb(tmp_path / "w.twb"); before = open(p).read()
+    s.etree.SubElement(s._parse_workbook(p).getroot(), "nonsense")
+    assert "Tableau would reject" in save(p) and open(p).read() == before
+
+
+@pytest.mark.parametrize("breakage", ["crash", "missing schema"])
+def test_no_save_when_the_check_cannot_run(tmp_path, monkeypatch, breakage):
+    p = twb(tmp_path / "w.twb"); before = open(p).read(); edit(p)
+    if breakage == "crash":
+        monkeypatch.setattr(schema_check, "schema_errors", lambda root: 1 / 0)
+    else:
+        monkeypatch.setattr(schema_check, "XSD_PATH", str(tmp_path / "gone.xsd"))
+        monkeypatch.setattr(schema_check, "_schema", None)
+    assert "could not run" in save(p) and open(p).read() == before
+    assert save(p, force=True).startswith("Workbook saved")
+
+
+# ---- small ones ------------------------------------------------------------------------------
+@pytest.mark.parametrize("pid", [0, 1, -1, "-1", None, "12; rm", True])
+def test_only_a_real_process_id_is_closed(monkeypatch, pid):
+    monkeypatch.setattr(tableau_verify.subprocess, "run", lambda *a, **k: pytest.fail("ran " + str(a)))
+    with pytest.raises(ValueError):
+        tableau_verify._terminate(pid)
+
+
+def test_shelves_resolve_plain_columns(tmp_path):
+    p = twb(tmp_path / "w.twb")
+    run(s.tableau_reorder_shelves(s.ReorderShelvesInput(filepath=p, worksheet_name="Sheet", rows=["Category"], cols=["Sales"])))
+    t = s._parse_workbook(p).getroot().find("worksheets/worksheet/table")
+    assert t.findtext("rows") == "[federated.1].[none:Category:nk]" and t.findtext("cols") == "[federated.1].[sum:Sales:qk]"
+
+
+def test_axis_range_is_not_reported_as_done(tmp_path):
+    p = twb(tmp_path / "w.twb")
+    r = run(s.tableau_set_axis(s.SetAxisInput(filepath=p, worksheet_name="Sheet", field_name="Sales", fixed_range_min=0)))
+    assert r.startswith("Error") and "not supported" in r
+
+
+def test_names_with_quotes(tmp_path):
+    p = twb(tmp_path / "w.twb")
+    for name in ("Bob's", 'say "hi"'):
+        assert run(s.tableau_create_dashboard(s.CreateDashboardInput(filepath=p, dashboard_name=name))).startswith("✅")
+        assert run(s.tableau_build_layout_tree(s.BuildLayoutTreeInput(
+            filepath=p, dashboard_name=name, layout_tree={"type": "vert"}))).startswith("Successfully")

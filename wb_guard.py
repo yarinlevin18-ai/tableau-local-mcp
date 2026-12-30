@@ -19,6 +19,10 @@ class WorkbookConflictError(RuntimeError):
     """The file changed on disk while unsaved edits are held in memory."""
 
 
+class SchemaCheckUnavailable(RuntimeError):
+    """The check against Tableau's schema could not run, so nothing is known about the workbook."""
+
+
 import re as _re
 _FCP_PREFIX = _re.compile(r"^_\.fcp\.[^.]+\.(true|false)\.\.\.")
 
@@ -32,18 +36,20 @@ def strip_fcp(tag) -> str:
 _meta: dict[str, tuple[tuple[int, int], str]] = {}
 
 
-def _sig(path: str) -> tuple[int, int]:
+def signature(path: str) -> tuple[int, int]:
+    """What the file looks like on disk now (modification time and size)."""
     st = os.stat(path)
     return (st.st_mtime_ns, st.st_size)
 
 
 def _digest(tree: etree._ElementTree) -> str:
-    return hashlib.sha1(etree.tostring(tree.getroot())).hexdigest()
+    return hashlib.sha256(etree.tostring(tree.getroot())).hexdigest()
 
 
-def record(path: str, tree: etree._ElementTree) -> None:
-    """Call right after parsing `path` from disk."""
-    _meta[path] = (_sig(path), _digest(tree))
+def record(path: str, tree: etree._ElementTree, sig: Optional[tuple[int, int]] = None) -> None:
+    """Call right after parsing `path` from disk. Pass the signature() taken before reading, so a
+    change made while the file was being read is noticed too."""
+    _meta[path] = (sig or signature(path), _digest(tree))
 
 
 def forget(path: str) -> None:
@@ -52,7 +58,7 @@ def forget(path: str) -> None:
 
 def disk_changed(path: str) -> bool:
     m = _meta.get(path)
-    return bool(m) and os.path.exists(path) and _sig(path) != m[0]
+    return bool(m) and os.path.exists(path) and signature(path) != m[0]
 
 
 def has_unsaved_edits(path: str, tree: etree._ElementTree) -> bool:
@@ -108,7 +114,10 @@ def validate_tree(root: etree._Element, baseline: Optional[etree._Element] = Non
     """Return human-readable problems Tableau would reject (empty list = looks fine).
 
     `baseline` is the workbook as it was on disk before our edits; schema violations that were
-    already there are not reported, so a workbook with old quirks can still be saved."""
+    already there are not reported, so a workbook with old quirks can still be saved.
+
+    Raises SchemaCheckUnavailable if the schema check itself fails: the caller must not report
+    such a workbook as checked."""
     problems: list[str] = []
     valid_marks = set(MARK_CLASSES.values())
     sheet_names = {w.get("name") for w in root.iter("worksheet")}
@@ -163,6 +172,6 @@ def validate_tree(root: etree._Element, baseline: Optional[etree._Element] = Non
         for msg, n in now.items():
             if n > before.get(msg, 0):
                 problems.append("schema: " + msg[:300])
-    except Exception:  # noqa: BLE001 - never block a save because the checker itself broke
-        pass
+    except Exception as e:  # noqa: BLE001
+        raise SchemaCheckUnavailable(f"{type(e).__name__}: {e}") from e
     return problems

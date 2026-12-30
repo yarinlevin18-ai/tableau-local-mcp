@@ -20,9 +20,23 @@ _USER_NS = "{http://www.tableausoftware.com/xml/user}"
 _schema: Optional[etree.XMLSchema] = None
 
 
-def _get_schema() -> Optional[etree.XMLSchema]:
+def parse_workbook_xml(data: bytes) -> etree._ElementTree:
+    """Parse workbook XML from an unknown sender: no DTD, no entities, no network. Tableau never
+    writes a DOCTYPE, so a file that has one is refused rather than cleaned up."""
+    parser = etree.XMLParser(remove_blank_text=False, strip_cdata=False, resolve_entities=False,
+                             load_dtd=False, no_network=True)
+    root = etree.fromstring(data, parser)
+    tree = root.getroottree()
+    if tree.docinfo.internalDTD is not None:
+        raise ValueError("the workbook XML has a DOCTYPE, which Tableau never writes; refusing to read it")
+    return tree
+
+
+def _get_schema() -> etree.XMLSchema:
     global _schema
-    if _schema is None and os.path.exists(XSD_PATH):
+    if _schema is None:
+        if not os.path.exists(XSD_PATH):
+            raise FileNotFoundError(f"Tableau's schema is missing: {XSD_PATH}")
         _schema = etree.XMLSchema(etree.parse(XSD_PATH))
     return _schema
 
@@ -65,11 +79,9 @@ def _owner(el: etree._Element) -> str:
 
 
 def schema_errors(root: etree._Element) -> list[str]:
-    """Schema violations in `root`, each prefixed with the sheet it is in. [] if valid or if the
-    XSD is not installed."""
+    """Schema violations in `root`, each prefixed with the sheet it is in. [] if valid. Raises if
+    the schema can't be loaded, so that "not checked" is never mistaken for "valid"."""
     sch = _get_schema()
-    if sch is None:
-        return []
     doc = normalize(root)
     sch.validate(doc)
     out = []

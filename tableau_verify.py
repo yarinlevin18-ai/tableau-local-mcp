@@ -13,7 +13,8 @@ import re
 import subprocess
 import sys
 import time
-import zipfile
+
+import safety
 
 IS_MAC = sys.platform == "darwin"
 IS_WINDOWS = sys.platform == "win32"
@@ -75,6 +76,9 @@ def _launch(app: str, path: str) -> None:
 
 
 def _terminate(pid: int) -> None:
+    # The pid comes from a log file. 0, 1 and negative numbers address whole groups of processes.
+    if not str(pid).isdigit() or int(pid) <= 1:
+        raise ValueError(f"refusing to close process {pid!r}")
     if IS_WINDOWS:
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
     else:
@@ -146,11 +150,7 @@ def _locate(path: str, errors: list[str]) -> list[dict]:
     Tableau's line numbers are offset from physical lines, so search forward for a line that
     fits the error text."""
     try:
-        if path.endswith(".twbx"):
-            z = zipfile.ZipFile(path)
-            twb = z.read([n for n in z.namelist() if n.endswith(".twb")][0]).decode("utf-8", "ignore")
-        else:
-            twb = open(path, encoding="utf-8", errors="ignore").read()
+        twb = safety.read_twb(path).decode("utf-8", "ignore")
     except Exception:  # noqa: BLE001
         return [{"error": e} for e in errors]
     lines = twb.split("\n")
@@ -182,14 +182,8 @@ def _locate(path: str, errors: list[str]) -> list[dict]:
 def _schema_details(path: str) -> list[str]:
     """Offline details for a rejected file, from Tableau's published workbook schema."""
     try:
-        from lxml import etree
         import schema_check
-        if path.endswith(".twbx"):
-            z = zipfile.ZipFile(path)
-            data = z.read([n for n in z.namelist() if n.endswith(".twb")][0])
-        else:
-            data = open(path, "rb").read()
-        return schema_check.schema_errors(etree.fromstring(data))
+        return schema_check.schema_errors(schema_check.parse_workbook_xml(safety.read_twb(path)).getroot())
     except Exception as e:  # noqa: BLE001
         return [f"(schema check unavailable: {type(e).__name__}: {e})"]
 
@@ -245,8 +239,12 @@ def verify(path: str, timeout: int = 60, close: bool = True) -> dict:
         # (possible on Windows), leave it alone so nobody's other work is lost.
         started_by_us = any("argv[0]" in str(r.get("v", "")) for r in rows)
         if started_by_us:
-            _terminate(pid)
-            result["closed"] = True
+            try:
+                _terminate(pid)
+                result["closed"] = True
+            except ValueError as e:
+                result["closed"] = False
+                result["note"] = f"Tableau was left open: {e}."
         else:
             result["closed"] = False
             result["note"] = "Opened inside an already-running Tableau; close that window yourself."

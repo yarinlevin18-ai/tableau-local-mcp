@@ -7,7 +7,7 @@
 
 An MCP server that lets Claude Code build and edit **Tableau workbooks** (`.twb` / `.twbx`) for you:
 worksheets, dashboards, calculated fields, filters, sorts, reference lines, KPI tiles, maps, dual-axis charts and more.
-It is the community project [`tableau-local-mcp`](https://github.com/evgenyovchar/tableau-local-mcp) plus fixes
+It is the community project [`tableau-local-mcp`](https://github.com/Evgenzh2007/tableau-local-mcp) plus fixes
 and a safety net so the files it writes actually open in Tableau.
 
 Works on **macOS and Windows**.
@@ -17,11 +17,13 @@ Works on **macOS and Windows**.
 ## What this version adds
 
 - **It checks its own work.** Before saving, every edit is validated against Tableau's published workbook schema.
-  If Tableau would reject the file, the save is refused with the exact reason instead of writing a broken workbook.
+  If the check finds a problem, or can't run, the save is refused with the reason instead of writing a broken
+  workbook (override with `force=true`).
 - **`tableau_verify_workbook` (new tool).** Opens a saved workbook in Tableau Desktop, reads Tableau's own log,
   and tells Claude whether it loaded cleanly.
 - **It won't overwrite your work.** If you changed and saved the workbook in Tableau after Claude loaded it,
-  Claude's next save is refused instead of silently erasing your changes (override with `force=true`).
+  Claude's next save is refused instead of silently erasing your changes. `force=true` overrides this, and even
+  then your version is kept in a `.bak` file and the result says so.
 - **Many tools fixed.** KPI tiles, filled-state maps, calculated fields, sets/bins/groups, filters, sorts,
   reference lines, dual-axis combo charts, duplicated sheets, titles and axis styles.
   See [PATCHES.md](PATCHES.md) for the list.
@@ -92,6 +94,7 @@ macOS shown; on Windows use `.\.venv\Scripts\python` and backslash paths.
 # Safety checks (no Tableau needed)
 .venv/bin/python tests/test_stale.py /path/to/Superstore-sample.twbx
 .venv/bin/python tests/test_windows_logic.py
+.venv/bin/pip install pytest && .venv/bin/python -m pytest tests/test_guards.py tests/test_security.py tests/test_hyper_guard.py
 
 # Full test: builds 17 workbooks and opens each in Tableau Desktop (~3 minutes).
 # Tableau windows will open and close by themselves; don't use Tableau meanwhile.
@@ -106,7 +109,7 @@ Start Claude Code and ask in plain language, giving the path of a workbook, for 
 
 > Open `~/Documents/Superstore.twbx`, add a sheet with sales by category as bars sorted high to low,
 > filtered to West and East, with an average line. Put it on a dashboard called "Overview", save it as
-> `~/Desktop/overview.twbx`, then verify it loads in Tableau.
+> `overview.twbx` in the same folder, then verify it loads in Tableau.
 
 Windows paths work too (`C:\Users\you\Documents\Superstore.twbx`). Workbook, sheet and field names in other
 languages (e.g. Hebrew) are fine; the server reads and writes UTF-8.
@@ -115,11 +118,31 @@ Good to know:
 
 1. Claude edits the workbook **in memory** and writes it when it calls `tableau_save_workbook`.
    Always work on a **copy** of an important workbook, or save to a new name with `output_path`.
+   A copy goes in the original's folder, or in `TABLEAU_ALLOWED_DIR` if you set it.
 2. After saving, ask Claude to run **`tableau_verify_workbook`** on the saved file, or just open it in Tableau.
 3. If you edit the workbook in Tableau too, **close or re-open it in Claude's session** between edits.
    The server detects the change and refuses to overwrite it.
 
+## Security
+
+This server runs on your computer with your permissions, and talks only to the Claude app that started it (stdio, no
+network port). Workbooks you get from other people are treated as untrusted:
+
+- A `.twbx` is read without unpacking it to paths it chooses, and XML with a DOCTYPE or entities is refused.
+- Extract queries are limited to one read-only `SELECT` that can't open other files.
+- Saves go only to a `.twb`/`.twbx` in the workbook's folder or `TABLEAU_ALLOWED_DIR`.
+
+Two things to keep in mind. Text inside a workbook (names, captions, tooltips, SQL) is shown to Claude, so a hostile
+file can try to give Claude instructions: keep Claude's permission prompts on when you open files you don't trust.
+And `tableau_verify_workbook` opens the file in Tableau Desktop, with everything it contains, so use it only on files
+you would open yourself.
+
+Found a problem? Please report it privately through the repository's Security tab if it is enabled, otherwise open
+an issue without the details.
+
 ## Limitations
+
+- **Fixed axis ranges** (`tableau_set_axis`) are not supported; the tool says so. Set them in Tableau (Edit Axis).
 
 - **Grand totals** (`tableau_add_totals`) are not supported. Tableau's file format for them is unknown,
   and the previous implementation produced files Tableau rejected. Turn them on in Tableau instead
