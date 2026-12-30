@@ -207,9 +207,16 @@ def test_backups_do_not_overwrite_each_other(tmp_path):
     assert len({s._backup(p) for _ in range(4)}) == 4
 
 
-def test_twb_is_not_written_into_a_twbx_name(tmp_path):
+@pytest.mark.parametrize("ext", ["twbx", "TWBX"])
+def test_file_type_follows_the_name(tmp_path, ext):
     p = twb(tmp_path / "a.twb"); edit(p)
-    assert "can't be saved as a .twbx" in save(p, output_path=str(tmp_path / "b.twbx"))
+    assert "can't be saved as a .twbx" in save(p, output_path=str(tmp_path / f"b.{ext}"))
+    p = twbx(tmp_path / "c.twbx", files=[("Data/x.csv", b"DATA")]); edit(p)
+    out = tmp_path / f"d.{ext}"
+    assert save(p, output_path=str(out)).startswith("Workbook saved")
+    assert zipfile.ZipFile(out).read("Data/x.csv") == b"DATA"
+    edit(p)
+    assert "holds no data" in save(p, output_path=str(tmp_path / f"e.{ext[:3]}"))
 
 
 # ---- the check against Tableau's rules ---------------------------------------------------------
@@ -237,6 +244,11 @@ def test_only_a_real_process_id_is_closed(monkeypatch, pid):
     monkeypatch.setattr(tableau_verify.subprocess, "run", lambda *a, **k: pytest.fail("ran " + str(a)))
     with pytest.raises(ValueError):
         tableau_verify._terminate(pid)
+
+
+def test_a_tableau_left_open_is_mentioned():
+    r = {"status": "loaded", "errors": [], "closed": False, "note": "Tableau was left open."}
+    assert "left open" in tableau_verify.format_result("w.twb", r)
 
 
 def test_shelves_resolve_plain_columns(tmp_path):

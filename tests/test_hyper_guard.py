@@ -2,7 +2,7 @@
 read another file or change the extract. No Tableau needed (tableauhyperapi ships the engine).
     .venv/bin/python -m pytest tests/test_hyper_guard.py
 """
-import asyncio, hashlib, os, sys
+import asyncio, hashlib, os, sys, time
 
 import pytest
 
@@ -78,7 +78,8 @@ def test_ordinary_queries_still_work(extract):
         "SELECT '\\' AS one": "\\",
         'SELECT "Name" FROM "Extract"."Extract" WHERE "Name" = \'n42\'': "n42",
     }.items():
-        assert expect in query(path, sql), sql
+        table = query(path, sql).split("**Query:**")[0]     # the answer without the echoed SQL
+        assert "**Rows returned:** 1\n" in table and expect in table, sql
     assert hashlib.sha256(open(path, "rb").read()).hexdigest() == before
 
 
@@ -89,6 +90,17 @@ def test_ordinary_queries_still_work(extract):
 ])
 def test_row_limit_always_holds(extract, sql):
     assert "**Rows returned:** 5\n" in query(extract[0], sql)
+
+
+def test_guard_is_fast_on_hostile_input():
+    t = time.monotonic()
+    for tail in ("--" * 20000, "/*x*/" * 20000, "(" * 20000, "'' " * 20000):
+        try:
+            safety.check_read_only_sql('SELECT 1 AS "external" ' + tail)
+        except ValueError:
+            pass
+        safety.check_read_only_sql('SELECT 1 AS "a" ' + tail)
+    assert time.monotonic() - t < 5
 
 
 def test_row_limit_detection():

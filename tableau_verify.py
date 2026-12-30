@@ -262,6 +262,8 @@ def format_result(path: str, r: dict) -> str:
         lines.append(f"- {e['error']}" + (f"  (near **{e['near']}**)" if e.get("near") else ""))
         if e.get("snippet"):
             lines.append(f"  `…{e['snippet']}…`")
+    if r.get("note"):
+        lines.append(r["note"])
     if r.get("schema"):
         lines.append("Schema check of the saved file (likely cause):")
         lines.extend(f"- {m[:260]}" for m in r["schema"][:10])

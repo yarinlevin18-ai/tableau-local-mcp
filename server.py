@@ -649,7 +649,7 @@ def _write_beside(output: str, source: str, tree: etree._ElementTree) -> str:
     fd, tmp = tempfile.mkstemp(prefix=".tableau_mcp_", suffix=".tmp", dir=os.path.dirname(target))
     try:
         with os.fdopen(fd, "wb") as fh:
-            if not output.endswith(".twbx"):
+            if not output.lower().endswith(".twbx"):
                 tree.write(fh, xml_declaration=True, encoding="utf-8", pretty_print=True)
             else:
                 with zipfile.ZipFile(source) as zin, zipfile.ZipFile(fh, "w", zipfile.ZIP_DEFLATED) as zout:
@@ -1264,7 +1264,7 @@ async def tableau_save_workbook(params: SaveWorkbookInput) -> str:
         else:
             output = filepath
 
-        if filepath.endswith(".twb") and output.endswith(".twbx"):
+        if filepath.endswith(".twb") and output.lower().endswith(".twbx"):
             return (
                 "Error: not saved - a .twb can't be saved as a .twbx here, because the packaged file would "
                 "be missing its data. Save it as .twb, or use File > Export Packaged Workbook in Tableau."
@@ -1327,7 +1327,7 @@ async def tableau_save_workbook(params: SaveWorkbookInput) -> str:
             result += f"\nBackup created at `{backup_path}`."
         if overwrites_changes:
             result += "\n⚠️ This replaced changes made to the file outside this server; they are in the backup."
-        if filepath.endswith(".twbx") and output.endswith(".twb"):
+        if filepath.endswith(".twbx") and output.lower().endswith(".twb"):
             result += "\n⚠️ A .twb holds no data: extracts and images packed in the .twbx are not in this file."
         return result
 
