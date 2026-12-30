@@ -1,0 +1,4 @@
+mcp>=1.28.1,<2
+lxml>=6.1.0
+pydantic>=2.4.0
+tableauhyperapi>=0.0.19000
