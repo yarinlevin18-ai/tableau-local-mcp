@@ -624,8 +624,8 @@ def _parse_workbook(filepath: str) -> etree._ElementTree:
 
 _CHANGED_ON_DISK = (
     "Error: the file changed on disk (e.g. it was saved from Tableau) after it was loaded here. "
-    "Saving now would overwrite those changes. Save to a different output_path, re-open the "
-    "workbook to pick up the new version, or pass force=true to overwrite anyway."
+    "Saving now would overwrite those changes. Save to a different output_path, reconnect "
+    "this server to drop its edits and read the new version, or pass force=true to overwrite anyway."
 )
 
 
@@ -633,9 +633,15 @@ def _backup(path: str) -> str:
     """Copy `path` to a new timestamped .bak next to it; never reuses an existing backup name."""
     base = f"{path}.{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     backup, n = f"{base}.bak", 1
-    while os.path.lexists(backup):
-        backup, n = f"{base}_{n}.bak", n + 1
-    shutil.copy2(path, backup)
+    while True:
+        try:  # "x" refuses an existing name, links included, so nothing is ever written through one
+            dst = open(backup, "xb")
+            break
+        except FileExistsError:
+            backup, n = f"{base}_{n}.bak", n + 1
+    with dst, open(path, "rb") as src:
+        shutil.copyfileobj(src, dst)
+    shutil.copystat(path, backup)
     return backup
 
 
@@ -1304,6 +1310,7 @@ async def tableau_save_workbook(params: SaveWorkbookInput) -> str:
 
         # Create backup. Always when the save replaces another workbook or someone's newer changes.
         backup_path = None
+        other = None if same_file or not os.path.exists(output) else wb_guard.signature(output)
         if os.path.exists(output) and (params.create_backup or overwrites_changes or not same_file):
             backup_path = _backup(output)
 
@@ -1312,6 +1319,8 @@ async def tableau_save_workbook(params: SaveWorkbookInput) -> str:
             # The checks above take a moment, so look once more right before replacing the file.
             if same_file and not params.force and wb_guard.disk_changed(filepath):
                 return _CHANGED_ON_DISK
+            if not same_file and (wb_guard.signature(output) if os.path.exists(output) else None) != other:
+                return f"Error: not saved - another program wrote `{output}` during the save. Try again."
             os.replace(tmp, os.path.realpath(output))
         finally:
             if os.path.exists(tmp):

@@ -42,6 +42,8 @@ def check_output_path(input_path: str, output_path: str, allowed_dir: Optional[s
     if not output_path.lower().endswith(WORKBOOK_EXTS):
         raise ValueError("output_path must end in .twb or .twbx")
     out = os.path.realpath(os.path.expanduser(output_path))
+    if not out.lower().endswith(WORKBOOK_EXTS):  # a link named x.twb that leads to another kind of file
+        raise ValueError("output_path must end in .twb or .twbx, also after following links")
     roots = [os.path.dirname(_norm(input_path))]
     if allowed_dir:
         roots.append(_norm(allowed_dir))

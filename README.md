@@ -120,7 +120,7 @@ Good to know:
    Always work on a **copy** of an important workbook, or save to a new name with `output_path`.
    A copy goes in the original's folder, or in `TABLEAU_ALLOWED_DIR` if you set it.
 2. After saving, ask Claude to run **`tableau_verify_workbook`** on the saved file, or just open it in Tableau.
-3. If you edit the workbook in Tableau too, **close or re-open it in Claude's session** between edits.
+3. If you edit the workbook in Tableau too, **save in Claude before you switch**, and the other way around.
    The server detects the change and refuses to overwrite it.
 
 ## Security
@@ -152,8 +152,8 @@ an issue without the details.
   and says so. Tableau shows an error dialog for files it rejects, and the OS prevents scripts from closing that
   dialog, so for rejected files the exact error comes from the offline schema check instead.
 - Only tested on Tableau 2026.3 and the Superstore sample. Other versions may differ; the bundled schema is `2026.3`.
-  To update it, replace the files in `schema/` with a newer version from the
-  [Tableau schemas repo](https://github.com/tableau/tableau-document-schemas).
+  To update it, add a newer file from the [Tableau schemas repo](https://github.com/tableau/tableau-document-schemas)
+  to `schema/`, put its name in `XSD_PATH` in `schema_check.py`, and restart the server.
 - Linux: the editing tools work; `tableau_verify_workbook` reports that it is unsupported (Tableau Desktop has no Linux version).
 
 ## Troubleshooting
@@ -162,7 +162,7 @@ an issue without the details.
 |---|---|
 | `claude mcp list` shows `tableau-local` failed | Run the server by hand (`.venv/bin/python server.py` / `.\.venv\Scripts\python server.py`) and read the error. Usually a dependency is missing (re-run the pip step) or `mcp` 2.x was installed (`requirements.txt` pins `mcp<2`). |
 | Claude doesn't see the new tools | `/mcp` > Reconnect, or restart Claude Code. |
-| Save says "the file changed on disk" | You (or Tableau) changed the file after Claude loaded it. Save to a different `output_path`, re-open it, or tell Claude to use `force=true`. |
+| Save says "the file changed on disk" | You (or Tableau) changed the file after Claude loaded it. Save to a different `output_path`, reconnect the server (`/mcp` > Reconnect) to drop Claude's edits and read the new version, or tell Claude to use `force=true` (your version is kept as a backup). |
 | Save says "not saved - Tableau would reject this workbook" | Working as intended. The message names the problem; tell Claude to fix that part. |
 | Verify: "Tableau Desktop not found" | Set `TABLEAU_EXE` (see above). |
 | Verify: "No load result within the timeout" | Tableau may be slow, blocked on a dialog, or the log folder differs. Close stray Tableau windows, check `TABLEAU_LOG_DIR`, or raise the timeout. |

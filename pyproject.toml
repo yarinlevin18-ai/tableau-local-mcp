@@ -35,4 +35,11 @@ Issues = "https://github.com/Evgenzh2007/tableau-local-mcp/issues"
 
 [build-system]
 requires = ["setuptools>=68.0", "wheel"]
-build-backend = "setuptools.backends._legacy:_Backend"
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["server", "safety", "schema_check", "tableau_verify", "wb_guard"]
+packages = ["schema"]
+
+[tool.setuptools.package-data]
+schema = ["*.xsd", "LICENSE*"]

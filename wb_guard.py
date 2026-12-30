@@ -77,7 +77,7 @@ def check_cached(path: str, tree: etree._ElementTree) -> bool:
             f"'{os.path.basename(path)}' was changed on disk (e.g. saved from Tableau) after this "
             "server loaded it, and this server also holds unsaved edits. Refusing to continue so "
             "neither set of changes is lost. Save with force=true to overwrite the file with the "
-            "in-memory version, or re-open the workbook to discard the in-memory edits."
+            "in-memory version, or reconnect this server (/mcp > Reconnect) to discard the in-memory edits."
         )
     return False
 
@@ -91,6 +91,8 @@ MARK_CLASSES: dict[str, str] = {
     "square": "Square", "text": "Text", "shape": "Shape", "pie": "Pie", "polygon": "Polygon",
     "multipolygon": "Multipolygon", "ganttbar": "GanttBar", "gantt bar": "GanttBar", "gantt": "GanttBar",
 }
+# Not offered when building sheets, but Tableau's schema allows them in an existing workbook.
+OTHER_MARK_CLASSES = {"Heatmap", "Icon", "PolyLine", "Rectangle", "VizExtension"}
 # 'Map' is not a mark class: Tableau draws a map from Automatic + Latitude/Longitude on the shelves
 # (or Multipolygon for filled shapes, which create_worksheet builds for generated lat/long).
 MARK_ALIASES: dict[str, str] = {"map": "Automatic"}
@@ -119,7 +121,7 @@ def validate_tree(root: etree._Element, baseline: Optional[etree._Element] = Non
     Raises SchemaCheckUnavailable if the schema check itself fails: the caller must not report
     such a workbook as checked."""
     problems: list[str] = []
-    valid_marks = set(MARK_CLASSES.values())
+    valid_marks = set(MARK_CLASSES.values()) | OTHER_MARK_CLASSES
     sheet_names = {w.get("name") for w in root.iter("worksheet")}
 
     for ws in root.iter("worksheet"):
@@ -138,8 +140,8 @@ def validate_tree(root: etree._Element, baseline: Optional[etree._Element] = Non
                 if (ci.get("column") or "").startswith("[["):
                     problems.append(f"[{name}] column-instance has doubled brackets: {ci.get('column')}")
             tags = [c.tag for c in view]
-            if "aggregation" in tags and tags[-1] != "aggregation":
-                problems.append(f"[{name}] <view>: <aggregation> must be the last child, found {tags}")
+            if "aggregation" in tags and set(tags[tags.index("aggregation") + 1:]) - {"calcs-on-densified-marks"}:
+                problems.append(f"[{name}] <view>: <aggregation> must come after the other children, found {tags}")
 
         if table.find("filter") is not None:
             problems.append(f"[{name}] <filter> must live inside <view>, not directly in <table>")

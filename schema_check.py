@@ -86,8 +86,20 @@ def schema_errors(root: etree._Element) -> list[str]:
     sch.validate(doc)
     out = []
     for e in sch.error_log:
-        out.append(f"[{_owner(_node_at(doc, e.line))}] {e.message}")
+        out.append(f"[{_owner(_node_of(doc, e))}] {e.message}")
     return out
+
+
+def _node_of(doc: etree._Element, error) -> Optional[etree._Element]:
+    """The element an error is about. Its line number alone is not enough: Tableau and other tools
+    can put a whole workbook on one line."""
+    try:
+        found = doc.getroottree().xpath(error.path) if error.path else []
+    except etree.XPathError:
+        found = []
+    if len(found) == 1 and isinstance(getattr(found[0], "tag", None), str):
+        return found[0]
+    return _node_at(doc, error.line)
 
 
 def _node_at(doc: etree._Element, line: int) -> Optional[etree._Element]:

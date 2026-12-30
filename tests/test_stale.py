@@ -40,6 +40,7 @@ def disk_sheets(path):
     twb = z.read([n for n in z.namelist() if n.endswith(".twb")][0]).decode("utf-8", "ignore")
     return len(re.findall(r"<worksheet\b", twb)) - len(re.findall(r"<worksheet\b[^>]*>\s*</worksheet>", twb))
 
-asyncio.run(main(sys.argv[1]))
-print("\nALL PASS" if not fails else f"\nFAILED: {fails}")
-sys.exit(1 if fails else 0)
+if __name__ == "__main__":
+    asyncio.run(main(sys.argv[1]))
+    print("\nALL PASS" if not fails else f"\nFAILED: {fails}")
+    sys.exit(1 if fails else 0)

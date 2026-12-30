@@ -270,3 +270,99 @@ def test_names_with_quotes(tmp_path):
         assert run(s.tableau_create_dashboard(s.CreateDashboardInput(filepath=p, dashboard_name=name))).startswith("✅")
         assert run(s.tableau_build_layout_tree(s.BuildLayoutTreeInput(
             filepath=p, dashboard_name=name, layout_tree={"type": "vert"}))).startswith("Successfully")
+
+
+# ---- Findings from the CodeRabbit review of the whole codebase ---------------------------------
+@pytest.mark.skipif(os.name == "nt", reason="links need extra rights on Windows")
+def test_output_link_to_another_kind_of_file(tmp_path):
+    p = twb(tmp_path / "a.twb"); edit(p)
+    (tmp_path / "config.xml").write_text("keep"); os.symlink(tmp_path / "config.xml", tmp_path / "export.twb")
+    assert "after following links" in save(p, output_path=str(tmp_path / "export.twb"))
+    assert (tmp_path / "config.xml").read_text() == "keep"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links need extra rights on Windows")
+def test_backup_never_writes_through_a_link(tmp_path, monkeypatch):
+    p = twb(tmp_path / "a.twb"); (tmp_path / "victim").write_text("keep")
+
+    class Clock(s.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 1)
+    monkeypatch.setattr(s, "datetime", Clock)
+    os.symlink(tmp_path / "victim", p + ".20260101_000000.bak")
+    backup = s._backup(p)
+    assert (tmp_path / "victim").read_text() == "keep"
+    assert backup.endswith("_1.bak") and open(backup).read() == open(p).read()
+
+
+@pytest.mark.parametrize("existed", [False, True])
+def test_file_written_by_others_during_save_as_is_kept(tmp_path, monkeypatch, existed):
+    p = twb(tmp_path / "a.twb"); out = tmp_path / "b.twb"
+    if existed:
+        twb(out, sheet="Old")
+    edit(p)
+    write = s._write_beside
+
+    def slow(*a):
+        tmp = write(*a); out.write_text("written by another program"); return tmp
+    monkeypatch.setattr(s, "_write_beside", slow)
+    assert "another program" in save(p, output_path=str(out))
+    assert out.read_text() == "written by another program"
+    assert not [f for f in os.listdir(tmp_path) if f.endswith(".tmp")]
+
+
+def test_existing_marks_and_view_children_the_schema_allows(tmp_path):
+    p = tmp_path / "a.twb"
+    p.write_text(TWB.format(sheet="S").replace("class='Automatic'", "class='Heatmap'")
+                 .replace("<aggregation value='true'/>", "<aggregation value='true'/><calcs-on-densified-marks/>"))
+    edit(str(p))
+    r = save(str(p))
+    assert "mark class" not in r and "<aggregation>" not in r
+
+
+def test_schema_error_names_the_right_sheet_on_one_line():
+    ws = "<worksheet name='{}'><table><view><datasources/><aggregation value='true'/></view><style/><panes>" \
+         "<pane><view><breakdown value='auto'/></view><mark class='{}'/></pane></panes><rows/><cols/></table></worksheet>"
+    xml = TWB.format(sheet="x")
+    head, tail = xml.split("<worksheets>")[0], "</worksheets></workbook>"
+    root = schema_check.parse_workbook_xml((head + "<worksheets>" + ws.format("Bad", "Nope") + ws.format("Good", "Bar") + tail).encode()).getroot()
+    hits = [e for e in schema_check.schema_errors(root) if "Nope" in e]
+    assert hits and all("worksheet 'Bad'" in e for e in hits)
+
+
+def log(tmp_path, monkeypatch, rows):
+    import json
+    with open(tmp_path / "log.txt", "w") as f:
+        f.writelines('{"ts":"2030-01-01T00:00:%02d.000",%s\n' % (i, json.dumps(r)[1:]) for i, r in enumerate(rows))
+    monkeypatch.setattr(tableau_verify, "LOG_DIR", str(tmp_path))
+    return lambda path: tableau_verify._new_rows("2026", path, 0)
+
+
+def test_verify_reads_only_its_own_workbook_in_the_log(tmp_path, monkeypatch):
+    new_rows = log(tmp_path, monkeypatch, [
+        {"pid": 5, "k": "x", "v": "argv[0]: Tableau"},
+        {"pid": 5, "k": "open", "v": "FileOpen event /w/Other.twb"},
+        {"pid": 5, "k": "end-workspace.open-workbook", "v": ""},
+        {"pid": 5, "k": "open", "v": "FileOpen event /w/Book.twb"},
+        {"pid": 6, "k": "open", "v": "FileOpen event /w/Book.twbx"},
+    ])
+    pid, rows = new_rows("/w/Book.twb")
+    assert pid == 5 and "end-workspace.open-workbook" not in {r["k"] for r in rows}
+    assert any("argv[0]" in r["v"] for r in rows)
+
+
+def test_verify_leaves_tableau_open_when_two_opened_the_file(tmp_path, monkeypatch):
+    new_rows = log(tmp_path, monkeypatch, [
+        {"pid": p, "k": "x", "v": v} for p in (5, 6) for v in ("argv[0]: Tableau", "argv[1]: /w/Book.twb")])
+    pid, rows = new_rows("/w/Book.twb")
+    assert pid == 6 and not any("argv[0]" in r["v"] for r in rows)
+
+
+def test_failed_close_and_setup_errors_are_reported(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(tableau_verify.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1))
+    with pytest.raises(ValueError):
+        tableau_verify._terminate(4321)
+    r = tableau_verify.format_result("w.twb", {"status": "error", "message": "Tableau Desktop not found"})
+    assert "Tableau Desktop not found" in r and "load errors" not in r

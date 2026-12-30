@@ -79,16 +79,16 @@ def _terminate(pid: int) -> None:
     # The pid comes from a log file. 0, 1 and negative numbers address whole groups of processes.
     if not str(pid).isdigit() or int(pid) <= 1:
         raise ValueError(f"refusing to close process {pid!r}")
-    if IS_WINDOWS:
-        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
-    else:
-        subprocess.run(["kill", str(pid)], capture_output=True)
+    cmd = ["taskkill", "/PID", str(pid), "/T", "/F"] if IS_WINDOWS else ["kill", str(pid)]
+    if subprocess.run(cmd, capture_output=True).returncode != 0:
+        raise ValueError(f"process {pid} could not be closed")
 
 
 def _same_path(text: str, path: str) -> bool:
-    """Is `path` mentioned inside log `text`? Slash- and (on Windows) case-insensitive."""
+    """Is `path` mentioned inside log `text`? Slash- and (on Windows) case-insensitive. The whole
+    name has to match: a.twb is not a.twbx."""
     norm = (lambda x: x.replace("\\", "/").lower()) if IS_WINDOWS else (lambda x: x)
-    return norm(path) in norm(text)
+    return re.search(re.escape(norm(path)) + r"(?!\w)", norm(text)) is not None
 
 
 def _now_ts() -> str:
@@ -99,12 +99,17 @@ def _now_ts() -> str:
 def _new_rows(since_ts: str, path: str, since_epoch: float):
     """Return (pid, rows) for log lines written at/after `since_ts` by the Tableau process that
     was launched for `path` (identified by its argv line). Tableau rotates log files on every
-    launch, so we look at every recently modified log and filter by timestamp, not by offset."""
+    launch, so we look at every recently modified log and filter by timestamp, not by offset.
+
+    A Tableau that was already running may just have finished opening another workbook, so apart
+    from its argv lines only what it logged after it was handed `path` is returned."""
     rows = []
     for f in glob.glob(os.path.join(LOG_DIR, "log*.txt")):
-        if "_bk" in f or os.path.getmtime(f) < since_epoch - 1:
+        if "_bk" in f:
             continue
         try:
+            if os.path.getmtime(f) < since_epoch - 1:
+                continue
             with open(f, "r", encoding="utf-8", errors="ignore") as fh:
                 for line in fh:
                     # line starts: {"ts":"2026-12-08T09:37:23.979",...
@@ -115,13 +120,21 @@ def _new_rows(since_ts: str, path: str, since_epoch: float):
                             pass
         except OSError:
             continue
-    pid = None
-    for r in rows:
+    rows.sort(key=lambda r: str(r.get("ts")))
+    pid, opened = None, {}
+    for i, r in enumerate(rows):
         v = str(r.get("v", ""))
         # The file reaches Tableau either as argv[1] (cold start) or as a FileOpen event.
         if _same_path(v, path) and ("argv[1]" in v or "FileOpen event" in v):
             pid = r.get("pid")
-    return pid, [r for r in rows if pid is not None and r.get("pid") == pid]
+            opened.setdefault(pid, i)
+    if pid is None:
+        return None, []
+    # If two Tableaus opened this workbook we can't tell which one is ours: without its argv[0]
+    # line the caller leaves it open.
+    argv = "argv[" if len(opened) == 1 else "argv[1]"
+    return pid, [r for i, r in enumerate(rows) if r.get("pid") == pid
+                 and (i >= opened[pid] and "argv[0]" not in str(r.get("v", "")) or argv in str(r.get("v", "")))]
 
 
 def _fits(line: str, col: int, msg: str):
@@ -256,7 +269,9 @@ def format_result(path: str, r: dict) -> str:
             "error": "❌ Tableau reported load errors",
             "rejected": "❌ Tableau rejected the workbook (error dialog; it hides the details until the dialog is closed)",
             "warnings": "⚠️ Tableau loaded the workbook but showed a warnings dialog (details hidden until it is closed)",
-            "timeout": "⚠️ No load result within the timeout"}.get(r["status"], f"⚠️ {r.get('message', r['status'])}")
+            "timeout": "⚠️ No load result within the timeout"}.get(r["status"], f"⚠️ {r['status']}")
+    if r.get("message"):  # Tableau never started, so it reported nothing about the workbook
+        head = f"⚠️ Not checked: {r['message']}"
     lines = [f"{head}: `{os.path.basename(path)}` ({r.get('seconds', '?')}s)"]
     for e in r.get("errors", []):
         lines.append(f"- {e['error']}" + (f"  (near **{e['near']}**)" if e.get("near") else ""))

@@ -7,7 +7,7 @@ Needs macOS + Tableau Desktop. Each case launches (and closes) a Tableau instanc
 Writes tests/RESULTS.md. A case passes only if every tool call succeeded, the pre-save checks
 passed, and Tableau reported no load errors.
 """
-import asyncio, os, shutil, sys, tempfile, time
+import asyncio, os, re, shutil, sys, tempfile, time
 
 for _stream in (sys.stdout, sys.stderr):      # Windows consoles default to a legacy code page
     try:
@@ -114,7 +114,7 @@ CASES = [bar, line, text_table, pie, scatter, gantt, kpi, map_polygon, combo, ca
 
 def ok(r):
     r = str(r)
-    return not r.lstrip().startswith(("Error", "❌")) and "Could not" not in r[:80]
+    return not r.lstrip().startswith(("Error", "❌")) and not re.search("Could not|not found", r[:80])
 
 
 async def run_case(case, src, tmp):
@@ -135,7 +135,7 @@ async def run_case(case, src, tmp):
     r = await asyncio.to_thread(tv.verify, f, 75)
     if r["status"] == "loaded":
         return "PASS", f"loaded in {r['seconds']}s"
-    msgs = "; ".join(f"{e['error']} [{e.get('near')}]" for e in r["errors"][:3]) or r["status"]
+    msgs = "; ".join(f"{e['error']} [{e.get('near')}]" for e in r.get("errors", [])[:3]) or r.get("message") or r["status"]
     return "TABLEAU-" + r["status"].upper(), msgs[:300]
 
 
@@ -155,7 +155,8 @@ async def main(src, only):
             fh.write(f"| {n} | {st} | {d.replace('|', '/')} |\n")
     ran = [r for r in rows if r[1] != "UNSUPPORTED"]
     print(f"\n{sum(r[1] == 'PASS' for r in ran)}/{len(ran)} passed ({len(rows) - len(ran)} unsupported) -> tests/RESULTS.md")
+    return all(r[1] == "PASS" for r in ran)
 
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1], set(sys.argv[2:])))
+    sys.exit(0 if asyncio.run(main(sys.argv[1], set(sys.argv[2:]))) else 1)
