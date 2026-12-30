@@ -25,6 +25,9 @@ Verified against Tableau Desktop 2026.3 with `tests/run_suite.py` (17 cases, res
   - Saves: atomic; the data always comes from the edited workbook, not from the file being replaced; the
     "changed on disk" check also works through symlinks and `output_path`; `force=true` always leaves a backup of
     changes it replaces; no save when the schema check can't run; a `.twb` is no longer written under a `.twbx` name.
+  - Saves also notice: a copy that would combine new data with older sheets, a change made during the save or with the
+    same size and time, a read-only file, and links that lead to another kind of file.
+  - Verify only closes a Tableau it can tell it started, and matches the whole workbook path.
   - `tableau_save_workbook` and `tableau_verify_workbook` no longer describe themselves as harmless to MCP clients.
   - Fixed: `tableau_reorder_shelves` wrote bare field names; `tableau_set_axis` reported a fixed range it never wrote;
     dashboard names with an apostrophe crashed two tools.

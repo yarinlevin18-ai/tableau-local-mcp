@@ -366,3 +366,88 @@ def test_failed_close_and_setup_errors_are_reported(monkeypatch):
         tableau_verify._terminate(4321)
     r = tableau_verify.format_result("w.twb", {"status": "error", "message": "Tableau Desktop not found"})
     assert "Tableau Desktop not found" in r and "load errors" not in r
+
+
+# ---- Findings from a second attack on the fixed code -------------------------------------------
+def test_copy_never_mixes_two_versions_silently(tmp_path, monkeypatch):
+    p = twbx(tmp_path / "a.twbx", files=[("Data/x.csv", b"OLD")]); edit(p)
+    time.sleep(0.02); twbx(tmp_path / "a.twbx", files=[("Data/x.csv", b"NEW")])
+    out = tmp_path / "c.twbx"
+    assert "changed on disk" in save(p, output_path=str(out)) and not out.exists()
+    assert "combined" in save(p, output_path=str(out), force=True)
+    # the same when the original changes while the copy is being written
+    p = twbx(tmp_path / "b.twbx", files=[("Data/x.csv", b"OLD")]); edit(p); write = s._write_beside
+
+    def slow(*a):
+        tmp = write(*a); time.sleep(0.02); twbx(tmp_path / "b.twbx", files=[("Data/x.csv", b"NEW")]); return tmp
+    monkeypatch.setattr(s, "_write_beside", slow)
+    assert "changed on disk" in save(p, output_path=str(tmp_path / "d.twbx")) and not (tmp_path / "d.twbx").exists()
+
+
+def test_change_during_a_forced_save_is_kept(tmp_path, monkeypatch):
+    p = twb(tmp_path / "w.twb"); edit(p); write = s._write_beside
+
+    def slow(*a):
+        tmp = write(*a); time.sleep(0.02); twb(tmp_path / "w.twb", "MY-MANUAL-WORK"); return tmp
+    monkeypatch.setattr(s, "_write_beside", slow)
+    assert "another program" in save(p, force=True) and "MY-MANUAL-WORK" in open(p).read()
+
+
+@pytest.mark.parametrize("kind", [twb, twbx])
+def test_change_that_keeps_size_and_time_is_noticed(tmp_path, kind):
+    p = kind(tmp_path / ("w." + kind.__name__), "Sheet-A"); st = os.stat(p); edit(p)
+    kind(tmp_path / ("w." + kind.__name__), "Sheet-B"); os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert os.stat(p).st_size == st.st_size
+    assert "changed on disk" in save(p, create_backup=False)
+
+
+def test_utf8_names_in_the_archive_survive(tmp_path):
+    name = "Data/מכירות.csv"; stand_in = "Data/" + "x" * len("מכירות".encode()) + ".csv"
+    p = twbx(tmp_path / "a.twbx", files=[(stand_in, b"1")])
+    raw = open(p, "rb").read().replace(stand_in.encode(), name.encode()); open(p, "wb").write(raw)  # no UTF-8 flag
+    edit(p)
+    assert save(p).startswith("Workbook saved")
+    assert name in zipfile.ZipFile(p).namelist()
+
+
+def test_tiny_file_cannot_fill_the_memory(tmp_path):
+    p = tmp_path / "bomb.twbx"
+    with zipfile.ZipFile(p, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("w.twb", b"<w>" + b"<a/>" * (safety.MAX_XML_NODES + 1) + b"</w>")
+    assert "too many elements" in sheets(str(p))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links need extra rights on Windows")
+def test_default_save_does_not_follow_a_link_to_another_kind_of_file(tmp_path):
+    target = tmp_path / "settings.xml"; twb(target); before = target.read_text()
+    p = tmp_path / "w.twb"; os.symlink(target, p); edit(str(p))
+    assert "is a link to a file" in save(str(p)) and target.read_text() == before
+
+
+def test_read_only_workbook_is_left_alone(tmp_path, monkeypatch):
+    p = twb(tmp_path / "w.twb"); edit(p); before = open(p).read()
+    monkeypatch.setattr(s.os, "access", lambda *a: False)  # chmod does not stop root
+    assert "read-only" in save(p) and open(p).read() == before
+
+
+def test_other_extracts_are_mentioned(tmp_path):
+    from tableauhyperapi import Connection, CreateMode, HyperProcess, SqlType, TableDefinition, Telemetry
+    h = str(tmp_path / "e.hyper")
+    with HyperProcess(Telemetry.DO_NOT_SEND_USAGE_DATA_TO_TABLEAU, parameters={"log_config": ""}) as hp:
+        with Connection(hp.endpoint, h, CreateMode.CREATE_AND_REPLACE) as c:
+            c.catalog.create_table(TableDefinition("t", [TableDefinition.Column("a", SqlType.int())]))
+    data = open(h, "rb").read()
+    p = twbx(tmp_path / "a.twbx", files=[("Data/first.hyper", data), ("Data/second.hyper", data)])
+    r = run(s.tableau_list_hyper_tables(s.HyperFileInput(filepath=p)))
+    assert "packs 2 extracts" in r and "`Data/second.hyper`" in r
+
+
+@pytest.mark.parametrize("rows", [
+    [{"pid": 5, "k": "o", "v": "FileOpen event /w/{name}"}],                                     # already running
+    [{"pid": 5, "k": "o", "v": "argv[0]: T"}, {"pid": 5, "k": "o", "v": "argv[1]: /Volumes/Bak/w/{name}"}],
+])
+def test_verify_never_closes_someone_elses_tableau(tmp_path, monkeypatch, rows):
+    name = "Sales argv[0].twb"
+    new_rows = log(tmp_path, monkeypatch, [{**r, "v": r["v"].replace("{name}", name)} for r in rows])
+    pid, found = new_rows("/w/" + name)
+    assert pid is None or not any(tableau_verify._is_startup_line(r) for r in found)

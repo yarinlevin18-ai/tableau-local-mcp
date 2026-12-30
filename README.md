@@ -162,7 +162,7 @@ an issue without the details.
 |---|---|
 | `claude mcp list` shows `tableau-local` failed | Run the server by hand (`.venv/bin/python server.py` / `.\.venv\Scripts\python server.py`) and read the error. Usually a dependency is missing (re-run the pip step) or `mcp` 2.x was installed (`requirements.txt` pins `mcp<2`). |
 | Claude doesn't see the new tools | `/mcp` > Reconnect, or restart Claude Code. |
-| Save says "the file changed on disk" | You (or Tableau) changed the file after Claude loaded it. Save to a different `output_path`, reconnect the server (`/mcp` > Reconnect) to drop Claude's edits and read the new version, or tell Claude to use `force=true` (your version is kept as a backup). |
+| Save says "the file changed on disk" | You (or Tableau) changed the file after Claude loaded it. Save a `.twb` to a different `output_path`, reconnect the server (`/mcp` > Reconnect) to drop Claude's edits and read the new version, or tell Claude to use `force=true` (your version is kept as a backup). |
 | Save says "not saved - Tableau would reject this workbook" | Working as intended. The message names the problem; tell Claude to fix that part. |
 | Verify: "Tableau Desktop not found" | Set `TABLEAU_EXE` (see above). |
 | Verify: "No load result within the timeout" | Tableau may be slow, blocked on a dialog, or the log folder differs. Close stray Tableau windows, check `TABLEAU_LOG_DIR`, or raise the timeout. |

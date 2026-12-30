@@ -624,8 +624,15 @@ def _parse_workbook(filepath: str) -> etree._ElementTree:
 
 _CHANGED_ON_DISK = (
     "Error: the file changed on disk (e.g. it was saved from Tableau) after it was loaded here. "
-    "Saving now would overwrite those changes. Save to a different output_path, reconnect "
+    "Saving now would overwrite those changes. Save a .twb to a different output_path, reconnect "
     "this server to drop its edits and read the new version, or pass force=true to overwrite anyway."
+)
+
+
+_DATA_CHANGED_ON_DISK = (
+    "Error: not saved - the original .twbx changed on disk after it was loaded here, so a copy would combine "
+    "its new data with the earlier sheets. Reconnect this server to drop its edits and read the new version, "
+    "or pass force=true to save the combination."
 )
 
 
@@ -664,12 +671,12 @@ def _write_beside(output: str, source: str, tree: etree._ElementTree) -> str:
                     for item in zin.infolist():
                         if item is twb:
                             continue
-                        copy_ = zipfile.ZipInfo(item.filename, item.date_time)
+                        copy_ = zipfile.ZipInfo(safety.entry_name(item), item.date_time)
                         copy_.compress_type = item.compress_type
                         copy_.external_attr = item.external_attr
                         with zout.open(copy_, "w", force_zip64=item.file_size >= 1 << 30) as dst:
                             safety.copy_member(zin, item, dst)
-                    with zout.open(twb.filename, "w", force_zip64=twb.file_size >= 1 << 30) as dst:
+                    with zout.open(safety.entry_name(twb), "w", force_zip64=twb.file_size >= 1 << 30) as dst:
                         tree.write(dst, xml_declaration=True, encoding="utf-8", pretty_print=True)
         for model in (target, source):  # mkstemp makes a private file; keep the usual permissions
             if os.path.exists(model):
@@ -1269,6 +1276,8 @@ async def tableau_save_workbook(params: SaveWorkbookInput) -> str:
                 return f"Error: not saved - {e}"
         else:
             output = filepath
+            if not os.path.realpath(output).lower().endswith(safety.WORKBOOK_EXTS):
+                return f"Error: not saved - `{filepath}` is a link to a file that is not a .twb or .twbx."
 
         if filepath.endswith(".twb") and output.lower().endswith(".twbx"):
             return (
@@ -1277,12 +1286,19 @@ async def tableau_save_workbook(params: SaveWorkbookInput) -> str:
             )
 
         same_file = os.path.exists(output) and os.path.exists(filepath) and os.path.samefile(output, filepath)
-        overwrites_changes = same_file and wb_guard.disk_changed(filepath)
+        source_changed = wb_guard.changed_since_load(filepath)
+        overwrites_changes = same_file and source_changed
+        # A .twbx also takes its data from the file it was loaded from, whatever the output is.
+        mixes_versions = source_changed and not same_file and output.lower().endswith(".twbx")
 
         # Safety checks (skipped with force=true)
         if not params.force:
             if overwrites_changes:
                 return _CHANGED_ON_DISK
+            if mixes_versions:
+                return _DATA_CHANGED_ON_DISK
+            if os.path.exists(output) and not os.access(output, os.W_OK):
+                return f"Error: not saved - `{output}` is read-only. Choose another output_path."
             if os.path.exists(output) and not same_file and not params.create_backup:
                 return (
                     f"Error: not saved - `{output}` is a different workbook that already exists. Keep "
@@ -1310,16 +1326,19 @@ async def tableau_save_workbook(params: SaveWorkbookInput) -> str:
 
         # Create backup. Always when the save replaces another workbook or someone's newer changes.
         backup_path = None
-        other = None if same_file or not os.path.exists(output) else wb_guard.signature(output)
+        replaced = wb_guard.signature(output) if os.path.exists(output) else None
         if os.path.exists(output) and (params.create_backup or overwrites_changes or not same_file):
             backup_path = _backup(output)
 
         tmp = _write_beside(output, filepath, tree)
         try:
             # The checks above take a moment, so look once more right before replacing the file.
-            if same_file and not params.force and wb_guard.disk_changed(filepath):
-                return _CHANGED_ON_DISK
-            if not same_file and (wb_guard.signature(output) if os.path.exists(output) else None) != other:
+            if not params.force and not source_changed and wb_guard.changed_since_load(filepath):
+                if same_file:
+                    return _CHANGED_ON_DISK
+                if output.lower().endswith(".twbx"):
+                    return _DATA_CHANGED_ON_DISK
+            if (wb_guard.signature(output) if os.path.exists(output) else None) != replaced:
                 return f"Error: not saved - another program wrote `{output}` during the save. Try again."
             os.replace(tmp, os.path.realpath(output))
         finally:
@@ -1336,6 +1355,8 @@ async def tableau_save_workbook(params: SaveWorkbookInput) -> str:
             result += f"\nBackup created at `{backup_path}`."
         if overwrites_changes:
             result += "\n⚠️ This replaced changes made to the file outside this server; they are in the backup."
+        if mixes_versions:
+            result += "\n⚠️ The original changed after it was loaded: its new data is combined with the earlier sheets."
         if filepath.endswith(".twbx") and output.lower().endswith(".twb"):
             result += "\n⚠️ A .twb holds no data: extracts and images packed in the .twbx are not in this file."
         return result
@@ -2302,6 +2323,12 @@ async def tableau_list_hyper_tables(params: HyperFileInput) -> str:
                 # Get all schemas
                 schemas = catalog.get_schema_names()
                 lines = [f"# Tables in '{os.path.basename(params.filepath)}'\n"]
+                if params.filepath.endswith(".twbx"):
+                    with zipfile.ZipFile(os.path.expanduser(params.filepath)) as z:
+                        packed = [safety.entry_name(i) for i in safety.twbx_members(z, ".hyper")]
+                    if len(packed) > 1:
+                        lines.append(f"⚠️ This workbook packs {len(packed)} extracts. The Hyper tools read only the "
+                                     f"first, `{packed[0]}`; not {', '.join(f'`{p}`' for p in packed[1:6])}.\n")
 
                 total_tables = 0
                 for schema in schemas:

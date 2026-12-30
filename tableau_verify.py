@@ -88,7 +88,13 @@ def _same_path(text: str, path: str) -> bool:
     """Is `path` mentioned inside log `text`? Slash- and (on Windows) case-insensitive. The whole
     name has to match: a.twb is not a.twbx."""
     norm = (lambda x: x.replace("\\", "/").lower()) if IS_WINDOWS else (lambda x: x)
-    return re.search(re.escape(norm(path)) + r"(?!\w)", norm(text)) is not None
+    return re.search(r"(?<![\w).-])" + re.escape(norm(path)) + r"(?!\w)", norm(text)) is not None
+
+
+def _is_startup_line(row: dict) -> bool:
+    """The line in which a new Tableau logs its own command. A file name can contain "argv[0]" too, so
+    nothing that looks like a path may come before it."""
+    return re.match(r"[^/\\]*argv\[0\]", str(row.get("v", ""))) is not None
 
 
 def _now_ts() -> str:
@@ -132,9 +138,8 @@ def _new_rows(since_ts: str, path: str, since_epoch: float):
         return None, []
     # If two Tableaus opened this workbook we can't tell which one is ours: without its argv[0]
     # line the caller leaves it open.
-    argv = "argv[" if len(opened) == 1 else "argv[1]"
     return pid, [r for i, r in enumerate(rows) if r.get("pid") == pid
-                 and (i >= opened[pid] and "argv[0]" not in str(r.get("v", "")) or argv in str(r.get("v", "")))]
+                 and (len(opened) == 1 if _is_startup_line(r) else i >= opened[pid])]
 
 
 def _fits(line: str, col: int, msg: str):
@@ -250,7 +255,7 @@ def verify(path: str, timeout: int = 60, close: bool = True) -> dict:
         # Only terminate a Tableau process we started ourselves: its startup lines (argv[0]) appear
         # in the log after we launched it. If the file was opened inside an already-running Tableau
         # (possible on Windows), leave it alone so nobody's other work is lost.
-        started_by_us = any("argv[0]" in str(r.get("v", "")) for r in rows)
+        started_by_us = any(_is_startup_line(r) for r in rows)
         if started_by_us:
             try:
                 _terminate(pid)

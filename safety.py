@@ -14,6 +14,7 @@ imports so the tests run without them.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -139,7 +140,8 @@ def has_row_limit(sql: str) -> bool:
 
 
 # ---------------------------------------------------------------- .twbx archives
-MAX_TWB_BYTES = 512 * 1024 * 1024  # a workbook's XML; real ones are a few MB
+MAX_TWB_BYTES = 256 * 1024 * 1024  # a workbook's XML; real ones are a few MB
+MAX_XML_NODES = 10_000_000  # tags and attributes; each takes far more memory than its few bytes of XML
 MIN_FREE_BYTES = 512 * 1024 * 1024  # left on the disk after unpacking an extract
 
 
@@ -172,13 +174,39 @@ def read_twb(path: str) -> bytes:
     """The workbook XML of a .twb or .twbx, read without unpacking anything to disk."""
     if path.endswith(".twbx"):
         with zipfile.ZipFile(path) as z:
-            return z.read(twb_member(z))
-    if not path.endswith(".twb"):
+            data = z.read(twb_member(z))
+    elif not path.endswith(".twb"):
         raise ValueError("File must be a .twb or .twbx file")
-    if os.path.getsize(path) > MAX_TWB_BYTES:
+    elif os.path.getsize(path) > MAX_TWB_BYTES:
         raise ValueError(f"the .twb is too large ({os.path.getsize(path):,} bytes)")
-    with open(path, "rb") as fh:
-        return fh.read()
+    else:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    if data.count(b"<") + data.count(b"=") > MAX_XML_NODES:
+        raise ValueError("the workbook XML has too many elements to open safely")
+    return data
+
+
+def fingerprint(path: str) -> str:
+    """A cheap summary of what a workbook contains: for a .twbx the checksums the ZIP already stores."""
+    if path.endswith(".twbx"):
+        with zipfile.ZipFile(path) as z:
+            found = repr([(i.filename, i.CRC, i.file_size) for i in z.infolist()]).encode("utf-8", "replace")
+    else:
+        with open(path, "rb") as fh:
+            found = fh.read()
+    return hashlib.sha256(found).hexdigest()
+
+
+def entry_name(item: zipfile.ZipInfo) -> str:
+    """Name of a ZIP entry. Some tools write UTF-8 names without saying so, which zipfile then
+    reads as cp437 and would write back garbled."""
+    if not item.flag_bits & 0x800:
+        try:
+            return item.filename.encode("cp437").decode("utf-8")
+        except UnicodeError:
+            pass
+    return item.filename
 
 
 def check_disk_space(folder: str, needed: int) -> None:

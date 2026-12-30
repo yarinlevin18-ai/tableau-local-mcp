@@ -14,6 +14,8 @@ from typing import Optional
 
 from lxml import etree
 
+import safety
+
 
 class WorkbookConflictError(RuntimeError):
     """The file changed on disk while unsaved edits are held in memory."""
@@ -34,6 +36,7 @@ def strip_fcp(tag) -> str:
 
 # ---------------------------------------------------------------- stale-file tracking
 _meta: dict[str, tuple[tuple[int, int], str]] = {}
+_prints: dict[str, str] = {}
 
 
 def signature(path: str) -> tuple[int, int]:
@@ -50,10 +53,19 @@ def record(path: str, tree: etree._ElementTree, sig: Optional[tuple[int, int]] =
     """Call right after parsing `path` from disk. Pass the signature() taken before reading, so a
     change made while the file was being read is noticed too."""
     _meta[path] = (sig or signature(path), _digest(tree))
+    _prints[path] = safety.fingerprint(path)
 
 
 def forget(path: str) -> None:
     _meta.pop(path, None)
+    _prints.pop(path, None)
+
+
+def changed_since_load(path: str) -> bool:
+    """disk_changed() for the save: also notices a change that kept the size and time."""
+    if disk_changed(path):
+        return True
+    return path in _prints and os.path.exists(path) and safety.fingerprint(path) != _prints[path]
 
 
 def disk_changed(path: str) -> bool:
