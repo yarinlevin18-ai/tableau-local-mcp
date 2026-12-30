@@ -46,6 +46,9 @@ EVASIONS = [
     'SELECT * FROM "external" /* x */ -- y\n ' + EXT[8:],
     'SELECT * FROM U&"\\0065xternal"' + EXT[8:],
     'SELECT * FROM "pg_catalog"."external"' + EXT[8:],
+    'SELECT * FROM "external"\u200b' + EXT[8:],      # characters only Hyper skips as spaces
+    'SELECT * FROM "external"\ufeff' + EXT[8:],
+    "SELECT * FROM external\u200b" + EXT[8:],
 ]
 
 
@@ -69,7 +72,7 @@ def test_ordinary_queries_still_work(extract):
     before = hashlib.sha256(open(path, "rb").read()).hexdigest()
     for sql, expect in {
         'SELECT COUNT(*) FROM "Extract"."Extract"': "3,000",
-        "SELECT 'it''s; DROP external() $5' AS \"external\"": "it's; DROP external() $5",
+        "SELECT 'it''s; DROP external() $5' AS \"External\"": "it's; DROP external() $5",
         'WITH "t" ("a") AS (SELECT 7) SELECT "a" FROM "t" -- done': "7",
         "SELECT /* note */ DATE '2020-01-02'": "2020-01-02",
         "SELECT '\\' AS one": "\\",

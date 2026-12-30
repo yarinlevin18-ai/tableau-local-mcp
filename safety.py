@@ -59,14 +59,11 @@ _FORBIDDEN = (
     "CALL", "EXECUTE", "PREPARE", "DEALLOCATE", "BEGIN", "COMMIT", "ROLLBACK", "START", "LOCK",
     "UNLOAD", "LOAD", "EXTERNAL", "SET_CONFIG",
 )
-# Functions that stay dangerous when written as a quoted identifier ("external"(...)).
+# Functions that stay callable as a quoted identifier ("external"(...)). Refused wherever the name
+# appears, because deciding "is this a call?" means knowing everything Hyper skips before the '('.
+# Quoted names are case-sensitive, so a column called "External" is not affected.
 _FORBIDDEN_CALLS = {"external", "set_config"}
 _FORBIDDEN_RE = re.compile(r"\b(" + "|".join(_FORBIDDEN) + r")\b", re.IGNORECASE)
-
-
-def _is_quoted_call(sql: str, end: int) -> bool:
-    """Is the quoted identifier that ends at `end` followed by '(' (ignoring spaces/comments)?"""
-    return re.match(r"(?:\s|--[^\r\n]*|/\*.*?\*/)*\(", sql[end:], re.DOTALL) is not None
 
 
 def _skeleton(sql: str) -> str:
@@ -93,8 +90,8 @@ def _skeleton(sql: str) -> str:
                         continue
                     break
                 j += 1
-            if c == '"' and sql[i + 1:j].lower() in _FORBIDDEN_CALLS and _is_quoted_call(sql, j + 1):
-                raise ValueError(f"{sql[i + 1:j]}() is not allowed in a read-only query")
+            if c == '"' and sql[i + 1:j] in _FORBIDDEN_CALLS:
+                raise ValueError(f'"{sql[i + 1:j]}" is not allowed in a read-only query')
             out.append(" '' " if c == "'" else ' "" ')
             i = j + 1
         elif sql.startswith("--", i):
@@ -109,6 +106,8 @@ def _skeleton(sql: str) -> str:
                 raise ValueError("nested comments are not allowed")
             i = j + 2
             out.append(" ")
+        elif not (c.isalnum() if ord(c) > 126 else c.isprintable() or c in "\t\r\n"):
+            raise ValueError(f"unexpected character U+{ord(c):04X} outside quotes")
         else:
             out.append(c)
             i += 1
