@@ -24,6 +24,8 @@ Works on **macOS and Windows**.
 - **It won't overwrite your work.** If you changed and saved the workbook in Tableau after Claude loaded it,
   Claude's next save is refused instead of silently erasing your changes. `force=true` overrides this, and even
   then your version is kept in a `.bak` file and the result says so.
+- **Edits are all or nothing.** If a tool fails halfway, or its result breaks Tableau's file rules, the workbook in
+  memory goes back to what it was and Claude gets the reason right away.
 - **Many tools fixed.** KPI tiles, filled-state maps, calculated fields, sets/bins/groups, filters, sorts,
   reference lines, dual-axis combo charts, duplicated sheets, titles and axis styles.
   See [PATCHES.md](PATCHES.md) for the list.
@@ -94,7 +96,7 @@ macOS shown; on Windows use `.\.venv\Scripts\python` and backslash paths.
 # Safety checks (no Tableau needed)
 .venv/bin/python tests/test_stale.py /path/to/Superstore-sample.twbx
 .venv/bin/python tests/test_windows_logic.py
-.venv/bin/pip install pytest && .venv/bin/python -m pytest tests/test_guards.py tests/test_security.py tests/test_hyper_guard.py
+.venv/bin/pip install pytest && .venv/bin/python -m pytest tests/test_guards.py tests/test_security.py tests/test_hyper_guard.py tests/test_edit_tools.py
 
 # Full test: builds 17 workbooks and opens each in Tableau Desktop (~3 minutes).
 # Tableau windows will open and close by themselves; don't use Tableau meanwhile.
@@ -142,7 +144,11 @@ an issue without the details.
 
 ## Limitations
 
-- **Fixed axis ranges** (`tableau_set_axis`) are not supported; the tool says so. Set them in Tableau (Edit Axis).
+- **Not supported; the tools say so and change nothing.** Set these in Tableau: fixed axis ranges, annotations, relative
+  date filters, legend visibility, worksheet fit, reference lines at a fixed value or with a fill, table calculation
+  addressing, number formats on a field, and actions that map a field to one with another name.
+- `tableau_set_axis` applies to every axis of the sheet, also when you name a field.
+- A datasource that combines several connections can't be edited with `tableau_modify_connection`.
 
 - **Grand totals** (`tableau_add_totals`) are not supported. Tableau's file format for them is unknown,
   and the previous implementation produced files Tableau rejected. Turn them on in Tableau instead

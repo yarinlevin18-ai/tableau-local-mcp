@@ -49,6 +49,10 @@ def _digest(tree: etree._ElementTree) -> str:
     return hashlib.sha256(etree.tostring(tree.getroot())).hexdigest()
 
 
+def same_content(a: etree._ElementTree, b: etree._ElementTree) -> bool:
+    return _digest(a) == _digest(b)
+
+
 def record(path: str, tree: etree._ElementTree, sig: Optional[tuple[int, int]] = None) -> None:
     """Call right after parsing `path` from disk. Pass the signature() taken before reading, so a
     change made while the file was being read is noticed too."""

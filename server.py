@@ -51,6 +51,7 @@ Tools (Data Query via Hyper API):
 
 import atexit
 import copy
+import functools
 import json
 import os
 import re
@@ -83,6 +84,53 @@ import schema_check  # hardened XML parsing + Tableau's published schema
 import wb_guard  # stale-file protection, mark classes, pre-save validation
 import tableau_verify  # open in Tableau Desktop + read its load log
 import safety  # output_path, read-only SQL and .twbx archive guards
+
+
+def _undo_bad_edits(register):
+    """Wrap every editing tool so that an edit is all or nothing. If the tool reports a problem, or
+    its result breaks Tableau's file rules (which would block the next save), the workbook in memory
+    goes back to what it was before the call."""
+    def tool(*args, **kwargs):
+        notes = kwargs.get("annotations")
+        read_only = notes.get("readOnlyHint") if isinstance(notes, dict) else getattr(notes, "readOnlyHint", None)
+
+        def decorate(fn):
+            if read_only or kwargs.get("name") in ("tableau_save_workbook", "tableau_verify_workbook"):
+                return register(*args, **kwargs)(fn)
+
+            @functools.wraps(fn)
+            async def run(params):
+                path = os.path.expanduser(params.filepath)
+                try:
+                    before = copy.deepcopy(_parse_workbook(path))
+                except Exception:  # noqa: BLE001 - the tool reports an unreadable workbook in its own words
+                    return await fn(params)
+                result = await fn(params)
+                after = _workbook_cache.get(path)
+                if after is None or wb_guard.same_content(before, after):
+                    return result
+                if not _DONE.match(str(result)):
+                    _workbook_cache[path] = before
+                    return result
+                try:
+                    problems = wb_guard.validate_tree(after.getroot(), before.getroot())
+                except wb_guard.SchemaCheckUnavailable:  # the save refuses in this case
+                    problems = []
+                if problems:
+                    _workbook_cache[path] = before
+                    shown = "\n".join(f"- {p}" for p in problems[:5])
+                    return (
+                        "Error: nothing was changed. This edit is not supported for this workbook: the result "
+                        f"would break Tableau's file rules.\n{shown}"
+                    )
+                return result
+            return register(*args, **kwargs)(run)
+        return decorate
+    return tool
+
+
+_DONE = re.compile(r"\s*(✅|Success|Modified|Removed|Added|Created|Updated|Renamed)")
+mcp.tool = _undo_bad_edits(mcp.tool)
 
 # =============================================================================
 # Input Models (Pydantic v2)
@@ -828,7 +876,7 @@ async def tableau_read_workbook_structure(params: ReadWorkbookInput) -> str:
         lines = [f"# Workbook Structure\n**File:** `{os.path.basename(params.filepath)}`\n**Tableau Version:** {version}\n"]
 
         # --- Datasources ---
-        datasources = root.findall(".//datasource")
+        datasources = root.findall("datasources/datasource")
         lines.append(f"## Datasources ({len(datasources)})\n")
         for ds in datasources:
             caption = ds.get("caption", ds.get("name", "unnamed"))
@@ -850,7 +898,7 @@ async def tableau_read_workbook_structure(params: ReadWorkbookInput) -> str:
                 lines.append(f"  - File: `{conn_filename}`")
 
             # Count calculated fields
-            calcs = ds.findall(".//column[@calculation]")
+            calcs = [c for c in ds.findall("column") if c.get("calculation") is not None or c.find("calculation") is not None]
             if calcs:
                 lines.append(f"  - Calculated fields: {len(calcs)}")
 
@@ -928,7 +976,9 @@ async def tableau_list_fields(params: DatasourceSelector) -> str:
             format_elem = col.find(".//format[@attr='numbers']")
             if format_elem is None:
                 format_elem = col.find(".//format[@attr='format-string']")
-            if format_elem is not None:
+            if col.get("default-format"):
+                default_format = f"`{col.get('default-format')}`"
+            elif format_elem is not None:
                 default_format = f"`{format_elem.get('value')}`"
                 
             lines.append(f"| {i} | {name} | {dtype} | {role} | {has_calc} | {default_format} |")
@@ -1033,6 +1083,9 @@ async def tableau_add_calculated_field(params: AddCalculatedFieldInput) -> str:
 
         # Build the internal name
         internal_name = _sanitize_field_name(params.field_name)
+        taken = {c.get("name") for c in ds.iter("column")}
+        if internal_name in taken:  # "A-B" and "A B" would otherwise share one internal name
+            internal_name = f"{internal_name[:-1]}_{uuid.uuid4().hex[:8]}]"
 
         # Create the <column> element
         col_elem = _insert_in_ds_order(ds, "column")
@@ -1208,6 +1261,13 @@ async def tableau_modify_connection(params: ModifyConnectionInput) -> str:
 
         if conn is None:
             return f"Error: No connection element found in datasource '{ds_caption}'."
+        named = conn.findall("named-connections/named-connection/connection")
+        if len(named) > 1:
+            names = ", ".join(n.getparent().get("caption") or n.getparent().get("name", "?") for n in named)
+            return (f"Error: datasource '{ds_caption}' combines {len(named)} connections ({names}). This tool can't "
+                    "tell which one you mean; change it in Tableau (Data Source > Edit Connection).")
+        if named:  # the outer element is only a wrapper, Tableau connects with the inner one
+            conn = named[0]
 
         changes = []
         for attr, value in [
@@ -1778,8 +1838,11 @@ async def tableau_list_sets(params: DatasourceSelector) -> str:
                 elif func == "end":
                     count = gf.get("count", "?")
                     direction = gf.get("end", "top")
-                    field = gf.get("field", "?")
-                    by_field = gf.get("{http://www.tableausoftware.com/xml/user}ui-filter-by-field", "?")
+                    order = gf.find("groupfilter[@function='order']")
+                    members = gf.find(".//groupfilter[@function='level-members']")
+                    field = gf.get("field") or (members.get("level") if members is not None else None) or "?"
+                    by_field = (gf.get("{http://www.tableausoftware.com/xml/user}ui-filter-by-field")
+                                or (order.get("expression") if order is not None else None) or "?")
                     lines.append(f"- **Type:** {'Top' if direction == 'top' else 'Bottom'} {count}")
                     lines.append(f"- **Field:** {field}")
                     lines.append(f"- **Ranked by:** {by_field}")
@@ -2240,14 +2303,23 @@ async def tableau_add_datasource_filter(params: AddDatasourceFilterInput) -> str
             filter_elem.set("class", "categorical")
             filter_elem.set("column", field_ref)
 
+            # All members except the listed ones, as in tableau_add_worksheet_filter. (A plain union
+            # is an include filter, whatever its ui-enumeration says.)
             groupfilter = etree.SubElement(filter_elem, "groupfilter")
-            groupfilter.set("function", "union")
-            groupfilter.set("{http://www.tableausoftware.com/xml/user}ui-domain", "relevant")
-            groupfilter.set("{http://www.tableausoftware.com/xml/user}ui-enumeration", "exclusive")
+            groupfilter.set("function", "except")
+            groupfilter.set("{http://www.tableausoftware.com/xml/user}ui-domain", "database")
+            groupfilter.set("{http://www.tableausoftware.com/xml/user}ui-enumeration", "inclusive")
             groupfilter.set("{http://www.tableausoftware.com/xml/user}ui-marker", "enumerate")
+            everything = etree.SubElement(groupfilter, "groupfilter")
+            everything.set("function", "level-members")
+            everything.set("level", field_ref)
+            excluded = groupfilter
+            if len(params.exclude_values) > 1:
+                excluded = etree.SubElement(groupfilter, "groupfilter")
+                excluded.set("function", "union")
 
             for val in params.exclude_values:
-                gf = etree.SubElement(groupfilter, "groupfilter")
+                gf = etree.SubElement(excluded, "groupfilter")
                 gf.set("function", "member")
                 gf.set("level", field_ref)
                 gf.set("member", f'"{val}"')
@@ -2261,9 +2333,9 @@ async def tableau_add_datasource_filter(params: AddDatasourceFilterInput) -> str
             filter_elem.set("included-values", "in-range")
 
             if params.min_value:
-                filter_elem.set("min", params.min_value)
+                etree.SubElement(filter_elem, "min").text = params.min_value
             if params.max_value:
-                filter_elem.set("max", params.max_value)
+                etree.SubElement(filter_elem, "max").text = params.max_value
 
             detail = f"Range: {params.min_value or '...'} to {params.max_value or '...'}"
 
@@ -4250,6 +4322,9 @@ async def tableau_add_action(params: AddActionInput) -> str:
                 exclude_param.set("value", ",".join(exclude_ws))
 
             if params.field_mappings:
+                if any(src != dst for src, dst in params.field_mappings.items()):
+                    return ("Error: mapping a field to one with another name is not supported by this server. "
+                            "Use the same field on both sides, or set the mapping in Tableau (Dashboard > Actions).")
                 # Use field-captions param
                 captions = etree.SubElement(command_elem, "param")
                 captions.set("name", "field-captions")
@@ -5690,6 +5765,21 @@ def _find_ws_datasource(root, ws, datasource_name=None):
     return top_ds[best_name], best_name
 
 
+def _is_field(root, ref: str, field_name: str) -> bool:
+    """Is the column reference `ref`, e.g. [ds].[sum:Sales:qk] or [Sales], exactly this field? Takes a
+    caption or an internal name. "Sales" is not "Sales Tax"."""
+    name = re.findall(r"\[((?:[^\]]|\]\])*)\]", ref)
+    if not name:
+        return False
+    parts = name[-1].split(":")
+    internal = ":".join(parts[1:-1]) if len(parts) >= 3 else name[-1]
+    wanted = field_name.strip("[]").lower()
+    if internal.lower() == wanted:
+        return True
+    return any((c.get("caption") or "").lower() == wanted and (c.get("name") or "").strip("[]") == internal
+               for c in root.iterfind("datasources/datasource/column"))
+
+
 def _find_column_in_ds(ds, field_name):
     """Find a column element in a datasource by caption or name.
     Returns column element or None."""
@@ -6069,9 +6159,10 @@ async def tableau_create_combo_chart(params: CreateComboChartInput) -> str:
         
         # Build the base sheet with the proven worksheet builder (correct view, dependencies,
         # simple-id and window), then turn it into a dual-axis combo.
+        ds, _ = _find_datasource(tree, params.datasource_name)
         res = await tableau_create_worksheet(CreateWorksheetInput(
             filepath=params.filepath, worksheet_name=params.worksheet_name,
-            datasource_name=params.datasource_name, rows=[params.measure_1, params.measure_2],
+            datasource_name=ds.get("name"), rows=[params.measure_1, params.measure_2],
             cols=list(params.dimensions), mark_type="Automatic"))
         if not str(res).startswith("✅"):
             return str(res)
@@ -6161,30 +6252,35 @@ async def tableau_build_layout_tree(params: BuildLayoutTreeInput) -> str:
         if dash is None:
             return f"Error: Dashboard '{params.dashboard_name}' not found."
             
+        zones = etree.Element("zones")
         old_zones = dash.find("zones")
         if old_zones is not None:
-            dash.remove(old_zones)
-            
-        zones = etree.SubElement(dash, "zones")
+            dash.replace(old_zones, zones)
+        else:
+            after = next((e for e in dash if e.tag in ("devicelayouts", "simple-id")), None)
+            dash.append(zones) if after is None else after.addprevious(zones)
         next_id = [1000] # Start high to avoid conflicts
         
-        def _build_zone(node, parent, next_id_ref):
+        def _build_zone(node, parent, next_id_ref, area=(0, 0, 100000, 100000)):
+            """`area` (x, y, w, h; 100000 = the whole dashboard) is used for what the node leaves out."""
             zone_type = node.get("type", "vert")
             z = etree.SubElement(parent, "zone")
             z.set("id", str(next_id_ref[0]))
             next_id_ref[0] += 1
             
-            # Width/Height optionally
-            if "w" in node: z.set("w", str(node["w"]))
-            if "h" in node: z.set("h", str(node["h"]))
-            if "x" in node: z.set("x", str(node["x"]))
-            if "y" in node: z.set("y", str(node["y"]))
+            area = tuple(int(node.get(k, d)) for k, d in zip("xywh", area))
+            for k, v in zip("xywh", area):
+                z.set(k, str(v))
             
             if zone_type in ("vert", "horz"):
                 z.set("type-v2", "layout-flow")
                 z.set("param", zone_type)
-                for child in node.get("children", []):
-                    _build_zone(child, z, next_id_ref)
+                children = node.get("children", [])
+                x, y, w, h = area
+                for i, child in enumerate(children):  # equal shares, below or beside each other
+                    n = len(children)
+                    share = (x, y + h * i // n, w, h // n) if zone_type == "vert" else (x + w * i // n, y, w // n, h)
+                    _build_zone(child, z, next_id_ref, share)
             elif zone_type == "worksheet":
                 z.set("type-v2", "layout-basic")
                 if "name" in node:
@@ -6278,7 +6374,11 @@ async def tableau_apply_theme(params: ApplyThemeInput) -> str:
         ws_names_str = ", ".join(ws.get("name", "?") for ws in target_ws)
 
         # ── PASS 1: Purge old color formats ──────────────────────────
-        purge_attrs = {"background-color", "band-color", "color"}
+        # Only what this call replaces; everything else keeps its colour.
+        purge = {(el, "background-color") for el in ("worksheet", "pane", "header", "cell") if params.background_color}
+        purge |= {(el, "band-color") for el in ("pane", "header", "cell") if params.row_band_color}
+        purge |= {(el, "color") for el in ("cell", "pane", "label", "legend") if params.text_color}
+        purge |= {(el, "color") for el in ("header", "title") if params.header_font_color}
         for ws in target_ws:
             table = ws.find("table")
             if table is None:
@@ -6288,7 +6388,7 @@ async def tableau_apply_theme(params: ApplyThemeInput) -> str:
                 continue
             for rule in style.findall("style-rule"):
                 for fmt in list(rule.findall("format")):
-                    if fmt.get("attr") in purge_attrs:
+                    if (rule.get("element"), fmt.get("attr")) in purge:
                         rule.remove(fmt)
 
         # ── PASS 2: Inject new styles ────────────────────────────────
@@ -6469,7 +6569,8 @@ async def tableau_create_dashboard(params: CreateDashboardInput) -> str:
         # Find dashboards container
         dashboards_container = root.find(".//dashboards")
         if dashboards_container is None:
-            dashboards_container = etree.SubElement(root, "dashboards")
+            dashboards_container = etree.Element("dashboards")
+            root.find("worksheets").addnext(dashboards_container)  # the schema wants it before <windows>
         
         # Create dashboard element
         dash = etree.SubElement(dashboards_container, "dashboard", nsmap=nsmap)
@@ -6837,59 +6938,28 @@ async def tableau_modify_worksheet(params: ModifyWorksheetInput) -> str:
         
         # 3. Handle Rows/Cols modifications
         if params.add_rows or params.add_cols or params.clear_rows or params.clear_cols:
-            # Find datasource for field resolution
-            datasources = root.findall(".//datasource[@caption]")
-            if not datasources:
-                datasources = [d for d in root.findall(".//datasource") if d.get("name", "").startswith("federated.")]
-            
-            ds = None
-            if params.datasource_name:
-                for d in datasources:
-                    if d.get("caption") == params.datasource_name or d.get("name") == params.datasource_name:
-                        ds = d
-                        break
-            elif len(datasources) >= 1:
-                ds = datasources[0]
-            
-            if ds is None:
-                return "Error: Could not find datasource."
-            
-            ds_name = ds.get("name")
-            
-            # Build field lookup
-            field_map = {}
-            for col in ds.findall(".//column"):
-                caption = col.get("caption", "")
-                name = col.get("name", "").strip("[]")
-                datatype = col.get("datatype", "string")
-                role = col.get("role", "dimension")
-                is_calc = col.find("calculation") is not None
-                
-                key = caption if caption else name
-                field_map[key] = {"name": name, "datatype": datatype, "role": role, "is_calc": is_calc}
-            
-            def _resolve_field_ref(field_name):
-                """Resolve field name to qualified shelf reference."""
-                info = field_map.get(field_name)
-                if not info:
+            table = ws.find("table")
+            view = table.find("view") if table is not None else None
+            if view is None:
+                return "Error: Worksheet has no view element."
+            ds, ds_name = _find_ws_datasource(root, ws, params.datasource_name)
+
+            def _shelf_ref(field_name):
+                """Shelf reference for a field, declared in the sheet's dependencies. None if unknown."""
+                info = _resolve_field_full(field_name, ds, ds_name)
+                if info is None:
                     return None
-                
-                col_name = info["name"]
-                role = info["role"]
-                is_calc = info["is_calc"]
-                datatype = info["datatype"]
-                
-                if role == "measure" or datatype in ("real", "integer"):
-                    if is_calc:
-                        return f"[{ds_name}].[usr:{col_name}:qk]"
-                    else:
-                        return f"[{ds_name}].[sum:{col_name}:qk]"
-                else:
-                    return f"[{ds_name}].[none:{col_name}:nk]"
-            
+                if info["column_elem"] is not None:
+                    _ensure_view_dependency(view, ds_name, info["column_elem"], info["qualified_name"],
+                                            info["derivation"], info["ci_type"])
+                return info["qualified_ref"]
+
+            def _join(current, refs):
+                """Fields side by side on a shelf are written (a / b), as in tableau_create_worksheet."""
+                refs = ([current] if current else []) + refs
+                return refs[0] if len(refs) == 1 else "(" + " / ".join(refs) + ")"
+
             # Modify Rows
-            rows = view.find("datasources/../../..//rows") if view.find("rows") is None else view.find("rows")
-            # Rows is actually at table level as direct child or rows text
             rows_elem = table.find("rows")
             cols_elem = table.find("cols")
             
@@ -6909,16 +6979,13 @@ async def tableau_modify_worksheet(params: ModifyWorksheetInput) -> str:
                 current = rows_elem.text.strip() if rows_elem.text else ""
                 new_refs = []
                 for f in params.add_rows:
-                    ref = _resolve_field_ref(f)
+                    ref = _shelf_ref(f)
                     if ref:
                         new_refs.append(ref)
                     else:
                         return f"Error: Field '{f}' not found in datasource."
                 
-                if current:
-                    rows_elem.text = current + " " + " ".join(new_refs)
-                else:
-                    rows_elem.text = " ".join(new_refs)
+                rows_elem.text = _join(current, new_refs)
                 changes.append(f"Added to Rows: {', '.join(params.add_rows)}")
             
             if params.add_cols:
@@ -6929,16 +6996,13 @@ async def tableau_modify_worksheet(params: ModifyWorksheetInput) -> str:
                 current = cols_elem.text.strip() if cols_elem.text else ""
                 new_refs = []
                 for f in params.add_cols:
-                    ref = _resolve_field_ref(f)
+                    ref = _shelf_ref(f)
                     if ref:
                         new_refs.append(ref)
                     else:
                         return f"Error: Field '{f}' not found in datasource."
                 
-                if current:
-                    cols_elem.text = current + " " + " ".join(new_refs)
-                else:
-                    cols_elem.text = " ".join(new_refs)
+                cols_elem.text = _join(current, new_refs)
                 changes.append(f"Added to Columns: {', '.join(params.add_cols)}")
         
         if not changes:
@@ -6958,6 +7022,10 @@ async def tableau_modify_worksheet(params: ModifyWorksheetInput) -> str:
 # =============================================================================
 # Tool #42: Add Encoding (Color/Size/Label/Detail/Shape/Tooltip)
 # =============================================================================
+
+_ENCODING_TAGS = {"color": "color", "size": "size", "label": "text", "text": "text", "detail": "lod",
+                  "shape": "shape", "tooltip": "tooltip"}
+
 
 class AddEncodingInput(BaseModel):
     filepath: str = Field(..., description="Absolute path to a .twb or .twbx file", min_length=1)
@@ -7009,8 +7077,10 @@ async def tableau_add_encoding(params: AddEncodingInput) -> str:
         if role == "measure":
             agg = (params.aggregation or "sum").lower()
             agg_map = {"sum": "sum", "avg": "avg", "min": "min", "max": "max", 
-                       "count": "cnt", "countd": "cntd", "median": "med", "none": "none"}
-            agg_prefix = agg_map.get(agg, "sum")
+                       "count": "cnt", "countd": "ctd", "median": "med", "none": "none"}
+            if agg not in agg_map:
+                return f"Error: Unknown aggregation '{params.aggregation}'. Use: {', '.join(agg_map)}"
+            agg_prefix = agg_map[agg]
             qualified = f"[{ds_name}].[{agg_prefix}:{col_name}:qk]"
         else:
             qualified = f"[{ds_name}].[none:{col_name}:nk]"
@@ -7022,7 +7092,7 @@ async def tableau_add_encoding(params: AddEncodingInput) -> str:
         
         encodings = pane.find("encodings")
         if encodings is None:
-            encodings = etree.SubElement(pane, "encodings")
+            encodings = _place_in_pane(pane, etree.Element("encodings"))
         
         # Check if encoding type already exists, replace it
         enc_type = params.encoding_type.lower()
@@ -7030,16 +7100,13 @@ async def tableau_add_encoding(params: AddEncodingInput) -> str:
         if enc_type not in valid_types:
             return f"Error: Invalid encoding type '{enc_type}'. Use: {', '.join(valid_types)}"
         
-        for existing in encodings.findall("encoding"):
-            if existing.get("attr") == enc_type:
+        # Each shelf has its own element, as tableau_create_worksheet writes them. Detail and tooltip
+        # hold any number of fields; the others hold one.
+        tag = _ENCODING_TAGS[enc_type]
+        for existing in encodings.findall(tag):
+            if tag not in ("lod", "tooltip") or existing.get("column") == qualified:
                 encodings.remove(existing)
-        
-        # Add new encoding
-        enc_elem = etree.SubElement(encodings, "encoding")
-        enc_elem.set("attr", enc_type)
-        enc_elem.set("column", qualified)
-        if enc_type == "color" and role == "measure":
-            enc_elem.set("type", "ordered-sequential")
+        etree.SubElement(encodings, tag).set("column", qualified)
         
         # Ensure datasource-dependencies includes this column
         view = table.find("view")
@@ -7120,14 +7187,16 @@ async def tableau_remove_encoding(params: RemoveEncodingInput) -> str:
         if ws is None:
             return f"Error: Worksheet '{params.worksheet_name}' not found."
         
+        tag = _ENCODING_TAGS.get(params.encoding_type.lower())
+        if tag is None:
+            return f"Error: Invalid encoding type '{params.encoding_type}'. Use: {', '.join(_ENCODING_TAGS)}"
         removed = False
         for pane in ws.findall(".//pane"):
             encodings = pane.find("encodings")
             if encodings is not None:
-                for enc in encodings.findall("encoding"):
-                    if enc.get("attr") == params.encoding_type.lower():
-                        encodings.remove(enc)
-                        removed = True
+                for enc in encodings.findall(tag):
+                    encodings.remove(enc)
+                    removed = True
         
         if not removed:
             return f"No '{params.encoding_type}' encoding found on worksheet '{params.worksheet_name}'."
@@ -7183,6 +7252,9 @@ async def tableau_add_reference_line(params: AddReferenceLineInput) -> str:
         if table is None:
             return "Error: No table element."
         
+        if params.formula == "custom":
+            return ("Error: a line at a fixed value is not supported by this server. Add it in Tableau "
+                    "(Analytics pane > Constant Line).")
         ds, ds_name = _find_ws_datasource(root, ws, params.datasource_name)
         
         # Resolve axis field
@@ -7211,7 +7283,7 @@ async def tableau_add_reference_line(params: AddReferenceLineInput) -> str:
         _place_in_pane(pane, rl)
         rl.set("axis-column", axis_qualified)
         rl.set("enable-instant-analytics", "true")
-        rl.set("formula", params.formula if params.formula != "custom" else "average")
+        rl.set("formula", params.formula)
         rl.set("id", ref_id)
         rl.set("label-type", params.label_type)
         rl.set("scope", params.scope)
@@ -7346,6 +7418,8 @@ async def tableau_set_axis(params: SetAxisInput) -> str:
 
         if not changes:
             return "No axis changes specified."
+        if params.field_name:
+            changes.append("Applies to every axis of this sheet, not only the one you named")
         
         _workbook_cache[os.path.expanduser(params.filepath)] = tree
         return (
@@ -7432,7 +7506,7 @@ async def tableau_set_worksheet_format(params: SetWorksheetFormatInput) -> str:
             set_fmt(cell_rule, "font-size", params.font_size)
             changes.append(f"Font size → {params.font_size}")
         if params.font_color:
-            set_fmt(cell_rule, "font-color", params.font_color)
+            set_fmt(cell_rule, "color", params.font_color)
             changes.append(f"Font color → {params.font_color}")
         if params.border_color:
             set_fmt(cell_rule, "border-color", params.border_color)
@@ -7447,7 +7521,7 @@ async def tableau_set_worksheet_format(params: SetWorksheetFormatInput) -> str:
             set_fmt(header_rule, "font-size", params.header_font_size)
             changes.append(f"Header font size → {params.header_font_size}")
         if params.header_font_color:
-            set_fmt(header_rule, "font-color", params.header_font_color)
+            set_fmt(header_rule, "color", params.header_font_color)
             changes.append(f"Header font color → {params.header_font_color}")
         
         # Mark styles
@@ -7686,9 +7760,10 @@ async def tableau_modify_dashboard(params: ModifyDashboardInput) -> str:
         
         # Title
         if params.title is not None:
-            title_elem = db.find("title")
+            lo = _ws_layout_options(db)  # same place as for a worksheet
+            title_elem = lo.find("title")
             if title_elem is None:
-                title_elem = etree.SubElement(db, "title")
+                title_elem = etree.SubElement(lo, "title")
             # Clear existing
             for child in list(title_elem):
                 title_elem.remove(child)
@@ -7785,8 +7860,7 @@ async def tableau_remove_worksheet_filter(params: RemoveWorksheetFilterInput) ->
         removed = 0
         for filt in ws.findall(".//filter"):
             if params.field_name:
-                col = filt.get("column", "")
-                if params.field_name in col or params.field_name.lower() in col.lower():
+                if _is_field(root, filt.get("column", ""), params.field_name):
                     filt.getparent().remove(filt)
                     removed += 1
             else:
@@ -7873,6 +7947,9 @@ async def tableau_rename_dashboard(params: RenameDashboardInput) -> str:
         root = tree.getroot()
         
         updated = 0
+        if params.new_name != params.old_name and any(
+                e.get("name") == params.new_name for e in root.iter("dashboard", "worksheet")):
+            return f"Error: a sheet named '{params.new_name}' already exists."
         
         # Rename dashboard element
         for db in root.findall(".//dashboard"):
@@ -7939,10 +8016,10 @@ async def tableau_remove_sort(params: RemoveSortInput) -> str:
             return f"Error: Worksheet '{params.worksheet_name}' not found."
 
         removed = 0
-        for sort_el in ws.findall(".//sort"):
+        sorts = [e for e in ws.iter("sort", "computed-sort", "manual-sort", "alphabetic-sort", "natural-sort")]
+        for sort_el in sorts:
             if params.field_name:
-                col = sort_el.get("column", "")
-                if params.field_name in col or params.field_name.lower() in col.lower():
+                if _is_field(root, sort_el.get("column", ""), params.field_name):
                     sort_el.getparent().remove(sort_el)
                     removed += 1
             else:
@@ -7980,22 +8057,11 @@ async def tableau_remove_datasource_filter(params: RemoveDatasourceFilterInput) 
         root = tree.getroot()
 
         removed = 0
-        for ds in root.findall(".//datasource"):
-            ds_caption = ds.get("caption", "")
-            ds_name_attr = ds.get("name", "")
-            if ds_name_attr == "Parameters":
-                continue
-            if params.datasource_name and params.datasource_name not in (ds_caption, ds_name_attr):
-                continue
-            for filt in ds.findall("filter"):
-                if params.field_name:
-                    col = filt.get("column", "")
-                    if params.field_name in col:
-                        ds.remove(filt)
-                        removed += 1
-                else:
-                    ds.remove(filt)
-                    removed += 1
+        ds, _ = _find_datasource(tree, params.datasource_name)  # asks when there are several
+        for filt in ds.findall("filter"):
+            if not params.field_name or _is_field(root, filt.get("column", ""), params.field_name):
+                ds.remove(filt)
+                removed += 1
 
         if removed == 0:
             return "No matching datasource filters found."
@@ -8207,7 +8273,9 @@ async def tableau_add_table_calculation(params: AddTableCalculationInput) -> str
 
         # Create the table calculation column
         safe_name = "Calculation_TC_" + params.field_name.replace(" ", "_").replace("/", "_")
-        col = etree.SubElement(target_ds, "column")
+        if any(c.get("name") == f"[{safe_name}]" for c in target_ds.iter("column")):
+            safe_name += "_" + uuid.uuid4().hex[:8]
+        col = _insert_in_ds_order(target_ds, "column")
         col.set("caption", params.field_name)
         col.set("datatype", "real")
         col.set("name", f"[{safe_name}]")
@@ -8867,7 +8935,7 @@ async def tableau_add_relative_date_filter(params: AddRelativeDateFilterInput) -
         if ws is None:
             return f"Error: Worksheet '{params.worksheet_name}' not found."
 
-        ds, ds_name = _find_ws_datasource(root, ws)
+        ds, ds_name = _find_ws_datasource(root, ws, params.datasource_name)
         if ds is None:
             return "Error: Cannot determine datasource."
 
@@ -9227,6 +9295,7 @@ async def tableau_set_dashboard_size(params: SetDashboardDeviceInput) -> str:
             size.set("maxwidth", str(w))
             size.set("minheight", str(h))
             size.set("minwidth", str(w))
+            size.set("sizing-mode", "fixed")
             desc = f"Fixed {w}×{h}"
         elif st == "automatic":
             # Remove fixed constraints
