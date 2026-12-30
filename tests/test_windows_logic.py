@@ -2,6 +2,7 @@
 Runs anywhere; it does NOT launch Tableau.   .venv/bin/python tests/test_windows_logic.py
 """
 import os, sys, tempfile
+from types import SimpleNamespace
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import tableau_verify as tv
 
@@ -17,6 +18,8 @@ log_text = 'File:C:/Users/Dana/סדנת מספרים/Book1.twbx'
 check("slashes+case", tv._same_path(log_text, r"c:\users\dana\סדנת מספרים\book1.twbx"))
 check("different file not matched", not tv._same_path(log_text, r"C:\Users\Dana\other.twbx"))
 
+check("a.twb is not a.twbx", not tv._same_path(log_text, r"C:\Users\Dana\סדנת מספרים\Book1.twb"))
+
 # 2. exe discovery picks the newest installed version under Program Files
 root = tempfile.mkdtemp()
 for v in ("2025.3", "2026.3", "2026.1"):
@@ -28,7 +31,7 @@ check("TABLEAU_EXE override", "2025.3" in (tv._find_app() or ""))
 
 # 3. taskkill is used on Windows, and only for a process we started
 calls = []
-tv.subprocess.run = lambda cmd, **k: calls.append(cmd)
+tv.subprocess.run = lambda cmd, **k: calls.append(cmd) or SimpleNamespace(returncode=0)
 tv._terminate(1234)
 check("uses taskkill /T /F", calls and calls[0][:2] == ["taskkill", "/PID"] and "/F" in calls[0])
 

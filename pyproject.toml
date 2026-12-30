@@ -22,17 +22,24 @@ classifiers = [
 ]
 
 dependencies = [
-    "mcp>=1.0.0,<2",
-    "lxml>=5.0.0",
-    "pydantic>=2.0.0",
+    "mcp>=1.28.1,<2",
+    "lxml>=6.1.0",
+    "pydantic>=2.4.0",
     "tableauhyperapi>=0.0.19000",
 ]
 
 [project.urls]
-Homepage = "https://github.com/evgenyovchar/tableau-local-mcp"
-Repository = "https://github.com/evgenyovchar/tableau-local-mcp"
-Issues = "https://github.com/evgenyovchar/tableau-local-mcp/issues"
+Homepage = "https://github.com/Evgenzh2007/tableau-local-mcp"
+Repository = "https://github.com/Evgenzh2007/tableau-local-mcp"
+Issues = "https://github.com/Evgenzh2007/tableau-local-mcp/issues"
 
 [build-system]
 requires = ["setuptools>=68.0", "wheel"]
-build-backend = "setuptools.backends._legacy:_Backend"
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["server", "safety", "schema_check", "tableau_verify", "wb_guard"]
+packages = ["schema"]
+
+[tool.setuptools.package-data]
+schema = ["*.xsd", "LICENSE*"]

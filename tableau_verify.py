@@ -13,7 +13,8 @@ import re
 import subprocess
 import sys
 import time
-import zipfile
+
+import safety
 
 IS_MAC = sys.platform == "darwin"
 IS_WINDOWS = sys.platform == "win32"
@@ -75,16 +76,25 @@ def _launch(app: str, path: str) -> None:
 
 
 def _terminate(pid: int) -> None:
-    if IS_WINDOWS:
-        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
-    else:
-        subprocess.run(["kill", str(pid)], capture_output=True)
+    # The pid comes from a log file. 0, 1 and negative numbers address whole groups of processes.
+    if not str(pid).isdigit() or int(pid) <= 1:
+        raise ValueError(f"refusing to close process {pid!r}")
+    cmd = ["taskkill", "/PID", str(pid), "/T", "/F"] if IS_WINDOWS else ["kill", str(pid)]
+    if subprocess.run(cmd, capture_output=True).returncode != 0:
+        raise ValueError(f"process {pid} could not be closed")
 
 
 def _same_path(text: str, path: str) -> bool:
-    """Is `path` mentioned inside log `text`? Slash- and (on Windows) case-insensitive."""
+    """Is `path` mentioned inside log `text`? Slash- and (on Windows) case-insensitive. The whole
+    name has to match: a.twb is not a.twbx."""
     norm = (lambda x: x.replace("\\", "/").lower()) if IS_WINDOWS else (lambda x: x)
-    return norm(path) in norm(text)
+    return re.search(r"(?<![\w).-])" + re.escape(norm(path)) + r"(?!\w)", norm(text)) is not None
+
+
+def _is_startup_line(row: dict) -> bool:
+    """The line in which a new Tableau logs its own command. A file name can contain "argv[0]" too, so
+    nothing that looks like a path may come before it."""
+    return re.match(r"[^/\\]*argv\[0\]", str(row.get("v", ""))) is not None
 
 
 def _now_ts() -> str:
@@ -95,12 +105,17 @@ def _now_ts() -> str:
 def _new_rows(since_ts: str, path: str, since_epoch: float):
     """Return (pid, rows) for log lines written at/after `since_ts` by the Tableau process that
     was launched for `path` (identified by its argv line). Tableau rotates log files on every
-    launch, so we look at every recently modified log and filter by timestamp, not by offset."""
+    launch, so we look at every recently modified log and filter by timestamp, not by offset.
+
+    A Tableau that was already running may just have finished opening another workbook, so apart
+    from its argv lines only what it logged after it was handed `path` is returned."""
     rows = []
     for f in glob.glob(os.path.join(LOG_DIR, "log*.txt")):
-        if "_bk" in f or os.path.getmtime(f) < since_epoch - 1:
+        if "_bk" in f:
             continue
         try:
+            if os.path.getmtime(f) < since_epoch - 1:
+                continue
             with open(f, "r", encoding="utf-8", errors="ignore") as fh:
                 for line in fh:
                     # line starts: {"ts":"2026-12-08T09:37:23.979",...
@@ -111,13 +126,20 @@ def _new_rows(since_ts: str, path: str, since_epoch: float):
                             pass
         except OSError:
             continue
-    pid = None
-    for r in rows:
+    rows.sort(key=lambda r: str(r.get("ts")))
+    pid, opened = None, {}
+    for i, r in enumerate(rows):
         v = str(r.get("v", ""))
         # The file reaches Tableau either as argv[1] (cold start) or as a FileOpen event.
         if _same_path(v, path) and ("argv[1]" in v or "FileOpen event" in v):
             pid = r.get("pid")
-    return pid, [r for r in rows if pid is not None and r.get("pid") == pid]
+            opened.setdefault(pid, i)
+    if pid is None:
+        return None, []
+    # If two Tableaus opened this workbook we can't tell which one is ours: without its argv[0]
+    # line the caller leaves it open.
+    return pid, [r for i, r in enumerate(rows) if r.get("pid") == pid
+                 and (len(opened) == 1 if _is_startup_line(r) else i >= opened[pid])]
 
 
 def _fits(line: str, col: int, msg: str):
@@ -146,11 +168,7 @@ def _locate(path: str, errors: list[str]) -> list[dict]:
     Tableau's line numbers are offset from physical lines, so search forward for a line that
     fits the error text."""
     try:
-        if path.endswith(".twbx"):
-            z = zipfile.ZipFile(path)
-            twb = z.read([n for n in z.namelist() if n.endswith(".twb")][0]).decode("utf-8", "ignore")
-        else:
-            twb = open(path, encoding="utf-8", errors="ignore").read()
+        twb = safety.read_twb(path).decode("utf-8", "ignore")
     except Exception:  # noqa: BLE001
         return [{"error": e} for e in errors]
     lines = twb.split("\n")
@@ -182,14 +200,8 @@ def _locate(path: str, errors: list[str]) -> list[dict]:
 def _schema_details(path: str) -> list[str]:
     """Offline details for a rejected file, from Tableau's published workbook schema."""
     try:
-        from lxml import etree
         import schema_check
-        if path.endswith(".twbx"):
-            z = zipfile.ZipFile(path)
-            data = z.read([n for n in z.namelist() if n.endswith(".twb")][0])
-        else:
-            data = open(path, "rb").read()
-        return schema_check.schema_errors(etree.fromstring(data))
+        return schema_check.schema_errors(schema_check.parse_workbook_xml(safety.read_twb(path)).getroot())
     except Exception as e:  # noqa: BLE001
         return [f"(schema check unavailable: {type(e).__name__}: {e})"]
 
@@ -243,10 +255,14 @@ def verify(path: str, timeout: int = 60, close: bool = True) -> dict:
         # Only terminate a Tableau process we started ourselves: its startup lines (argv[0]) appear
         # in the log after we launched it. If the file was opened inside an already-running Tableau
         # (possible on Windows), leave it alone so nobody's other work is lost.
-        started_by_us = any("argv[0]" in str(r.get("v", "")) for r in rows)
+        started_by_us = any(_is_startup_line(r) for r in rows)
         if started_by_us:
-            _terminate(pid)
-            result["closed"] = True
+            try:
+                _terminate(pid)
+                result["closed"] = True
+            except ValueError as e:
+                result["closed"] = False
+                result["note"] = f"Tableau was left open: {e}."
         else:
             result["closed"] = False
             result["note"] = "Opened inside an already-running Tableau; close that window yourself."
@@ -258,12 +274,16 @@ def format_result(path: str, r: dict) -> str:
             "error": "❌ Tableau reported load errors",
             "rejected": "❌ Tableau rejected the workbook (error dialog; it hides the details until the dialog is closed)",
             "warnings": "⚠️ Tableau loaded the workbook but showed a warnings dialog (details hidden until it is closed)",
-            "timeout": "⚠️ No load result within the timeout"}.get(r["status"], f"⚠️ {r.get('message', r['status'])}")
+            "timeout": "⚠️ No load result within the timeout"}.get(r["status"], f"⚠️ {r['status']}")
+    if r.get("message"):  # Tableau never started, so it reported nothing about the workbook
+        head = f"⚠️ Not checked: {r['message']}"
     lines = [f"{head}: `{os.path.basename(path)}` ({r.get('seconds', '?')}s)"]
     for e in r.get("errors", []):
         lines.append(f"- {e['error']}" + (f"  (near **{e['near']}**)" if e.get("near") else ""))
         if e.get("snippet"):
             lines.append(f"  `…{e['snippet']}…`")
+    if r.get("note"):
+        lines.append(r["note"])
     if r.get("schema"):
         lines.append("Schema check of the saved file (likely cause):")
         lines.extend(f"- {m[:260]}" for m in r["schema"][:10])

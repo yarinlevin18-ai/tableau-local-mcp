@@ -14,9 +14,15 @@ from typing import Optional
 
 from lxml import etree
 
+import safety
+
 
 class WorkbookConflictError(RuntimeError):
     """The file changed on disk while unsaved edits are held in memory."""
+
+
+class SchemaCheckUnavailable(RuntimeError):
+    """The check against Tableau's schema could not run, so nothing is known about the workbook."""
 
 
 import re as _re
@@ -30,29 +36,41 @@ def strip_fcp(tag) -> str:
 
 # ---------------------------------------------------------------- stale-file tracking
 _meta: dict[str, tuple[tuple[int, int], str]] = {}
+_prints: dict[str, str] = {}
 
 
-def _sig(path: str) -> tuple[int, int]:
+def signature(path: str) -> tuple[int, int]:
+    """What the file looks like on disk now (modification time and size)."""
     st = os.stat(path)
     return (st.st_mtime_ns, st.st_size)
 
 
 def _digest(tree: etree._ElementTree) -> str:
-    return hashlib.sha1(etree.tostring(tree.getroot())).hexdigest()
+    return hashlib.sha256(etree.tostring(tree.getroot())).hexdigest()
 
 
-def record(path: str, tree: etree._ElementTree) -> None:
-    """Call right after parsing `path` from disk."""
-    _meta[path] = (_sig(path), _digest(tree))
+def record(path: str, tree: etree._ElementTree, sig: Optional[tuple[int, int]] = None) -> None:
+    """Call right after parsing `path` from disk. Pass the signature() taken before reading, so a
+    change made while the file was being read is noticed too."""
+    _meta[path] = (sig or signature(path), _digest(tree))
+    _prints[path] = safety.fingerprint(path)
 
 
 def forget(path: str) -> None:
     _meta.pop(path, None)
+    _prints.pop(path, None)
+
+
+def changed_since_load(path: str) -> bool:
+    """disk_changed() for the save: also notices a change that kept the size and time."""
+    if disk_changed(path):
+        return True
+    return path in _prints and os.path.exists(path) and safety.fingerprint(path) != _prints[path]
 
 
 def disk_changed(path: str) -> bool:
     m = _meta.get(path)
-    return bool(m) and os.path.exists(path) and _sig(path) != m[0]
+    return bool(m) and os.path.exists(path) and signature(path) != m[0]
 
 
 def has_unsaved_edits(path: str, tree: etree._ElementTree) -> bool:
@@ -71,7 +89,7 @@ def check_cached(path: str, tree: etree._ElementTree) -> bool:
             f"'{os.path.basename(path)}' was changed on disk (e.g. saved from Tableau) after this "
             "server loaded it, and this server also holds unsaved edits. Refusing to continue so "
             "neither set of changes is lost. Save with force=true to overwrite the file with the "
-            "in-memory version, or re-open the workbook to discard the in-memory edits."
+            "in-memory version, or reconnect this server (/mcp > Reconnect) to discard the in-memory edits."
         )
     return False
 
@@ -85,6 +103,8 @@ MARK_CLASSES: dict[str, str] = {
     "square": "Square", "text": "Text", "shape": "Shape", "pie": "Pie", "polygon": "Polygon",
     "multipolygon": "Multipolygon", "ganttbar": "GanttBar", "gantt bar": "GanttBar", "gantt": "GanttBar",
 }
+# Not offered when building sheets, but Tableau's schema allows them in an existing workbook.
+OTHER_MARK_CLASSES = {"Heatmap", "Icon", "PolyLine", "Rectangle", "VizExtension"}
 # 'Map' is not a mark class: Tableau draws a map from Automatic + Latitude/Longitude on the shelves
 # (or Multipolygon for filled shapes, which create_worksheet builds for generated lat/long).
 MARK_ALIASES: dict[str, str] = {"map": "Automatic"}
@@ -108,9 +128,12 @@ def validate_tree(root: etree._Element, baseline: Optional[etree._Element] = Non
     """Return human-readable problems Tableau would reject (empty list = looks fine).
 
     `baseline` is the workbook as it was on disk before our edits; schema violations that were
-    already there are not reported, so a workbook with old quirks can still be saved."""
+    already there are not reported, so a workbook with old quirks can still be saved.
+
+    Raises SchemaCheckUnavailable if the schema check itself fails: the caller must not report
+    such a workbook as checked."""
     problems: list[str] = []
-    valid_marks = set(MARK_CLASSES.values())
+    valid_marks = set(MARK_CLASSES.values()) | OTHER_MARK_CLASSES
     sheet_names = {w.get("name") for w in root.iter("worksheet")}
 
     for ws in root.iter("worksheet"):
@@ -129,8 +152,8 @@ def validate_tree(root: etree._Element, baseline: Optional[etree._Element] = Non
                 if (ci.get("column") or "").startswith("[["):
                     problems.append(f"[{name}] column-instance has doubled brackets: {ci.get('column')}")
             tags = [c.tag for c in view]
-            if "aggregation" in tags and tags[-1] != "aggregation":
-                problems.append(f"[{name}] <view>: <aggregation> must be the last child, found {tags}")
+            if "aggregation" in tags and set(tags[tags.index("aggregation") + 1:]) - {"calcs-on-densified-marks"}:
+                problems.append(f"[{name}] <view>: <aggregation> must come after the other children, found {tags}")
 
         if table.find("filter") is not None:
             problems.append(f"[{name}] <filter> must live inside <view>, not directly in <table>")
@@ -163,6 +186,6 @@ def validate_tree(root: etree._Element, baseline: Optional[etree._Element] = Non
         for msg, n in now.items():
             if n > before.get(msg, 0):
                 problems.append("schema: " + msg[:300])
-    except Exception:  # noqa: BLE001 - never block a save because the checker itself broke
-        pass
+    except Exception as e:  # noqa: BLE001
+        raise SchemaCheckUnavailable(f"{type(e).__name__}: {e}") from e
     return problems

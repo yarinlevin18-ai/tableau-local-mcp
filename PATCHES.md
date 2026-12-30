@@ -17,4 +17,19 @@ Verified against Tableau Desktop 2026.3 with `tests/run_suite.py` (17 cases, res
 - **Security** (`safety.py`): `tableau_save_workbook` only writes a `.twb`/`.twbx` `output_path` inside the input
   workbook's folder or `TABLEAU_ALLOWED_DIR` (symlinks resolved); `tableau_query_hyper` runs one read-only `SELECT`/`WITH`
   statement only (no chained statements, DML/DDL, `INTO` or `external()`).
-- Tests: `tests/run_suite.py`, `tests/probe_marks.py`, `tests/test_stale.py`, `tests/test_guards.py`.
+- **Security and data-safety audit** (30 Dec 2026):
+  - Query guard: refuses SQL syntax that Hyper reads differently from the guard; the row limit always applies.
+  - `.twbx`: entry names never decide where files are read or written; sizes are checked; one `.twb` only; extracted
+    data is deleted when the server exits, and read again when the workbook changes.
+  - XML: no DOCTYPE, entities, DTDs or network. Needs `lxml` 6.1.0+, `mcp` 1.28.1+, `pydantic` 2.4.0+.
+  - Saves: atomic; the data always comes from the edited workbook, not from the file being replaced; the
+    "changed on disk" check also works through symlinks and `output_path`; `force=true` always leaves a backup of
+    changes it replaces; no save when the schema check can't run; a `.twb` is no longer written under a `.twbx` name.
+  - Saves also notice: a copy that would combine new data with older sheets, a change made during the save or with the
+    same size and time, a read-only file, and links that lead to another kind of file.
+  - Verify only closes a Tableau it can tell it started, and matches the whole workbook path.
+  - `tableau_save_workbook` and `tableau_verify_workbook` no longer describe themselves as harmless to MCP clients.
+  - Fixed: `tableau_reorder_shelves` wrote bare field names; `tableau_set_axis` reported a fixed range it never wrote;
+    dashboard names with an apostrophe crashed two tools.
+- Tests: `tests/run_suite.py`, `tests/probe_marks.py`, `tests/test_stale.py`, `tests/test_guards.py`,
+  `tests/test_security.py`, `tests/test_hyper_guard.py`.

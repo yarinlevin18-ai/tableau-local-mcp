@@ -30,8 +30,11 @@ async def main(src):
     print(await s.tableau_save_workbook(s.SaveWorkbookInput(filepath=f, create_backup=False, force=True)))
     r = tv.verify(f, timeout=90)
     print(tv.format_result(f, r))
+    if r["status"] not in ("loaded", "error"):
+        sys.exit("\nNo clear answer from Tableau, so nothing is reported as accepted.")
     bad = set(re.findall(r"value '([^']*)' not in enumeration", " ".join(e["error"] for e in r["errors"])))
     ok = [c for c in CANDIDATES if c not in bad]
     print("\nREJECTED:", sorted(bad)); print("ACCEPTED:", ok)
 
-asyncio.run(main(sys.argv[1]))
+if __name__ == "__main__":
+    asyncio.run(main(sys.argv[1]))
