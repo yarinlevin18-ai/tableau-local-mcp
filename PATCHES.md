@@ -31,5 +31,15 @@ Verified against Tableau Desktop 2026.3 with `tests/run_suite.py` (17 cases, res
   - `tableau_save_workbook` and `tableau_verify_workbook` no longer describe themselves as harmless to MCP clients.
   - Fixed: `tableau_reorder_shelves` wrote bare field names; `tableau_set_axis` reported a fixed range it never wrote;
     dashboard names with an apostrophe crashed two tools.
+- **Editing tools** (30 Dec 2026):
+  - An edit that fails, or whose result Tableau's schema rejects, is undone and reported at once.
+  - Changed the wrong thing before: excluding values with a datasource filter included them; removing the filter on
+    "Sales" also removed "Sales Tax"; removing a datasource filter without naming the datasource hit all of them;
+    `tableau_modify_connection` changed the wrapper instead of the real connection; two similar field names shared one
+    internal name; a theme cleared colours it did not set.
+  - Could not be saved before: the first dashboard in a workbook, dashboard titles, `tableau_build_layout_tree`,
+    `tableau_add_encoding`, text colours, datasource range filters.
+  - Did nothing before: `tableau_remove_sort`, `tableau_remove_encoding`, combo charts without a datasource name.
+  - Fields added to a shelf are declared in the sheet and joined the way Tableau writes them.
 - Tests: `tests/run_suite.py`, `tests/probe_marks.py`, `tests/test_stale.py`, `tests/test_guards.py`,
-  `tests/test_security.py`, `tests/test_hyper_guard.py`.
+  `tests/test_security.py`, `tests/test_hyper_guard.py`, `tests/test_edit_tools.py`.

@@ -265,7 +265,9 @@ def test_axis_range_is_not_reported_as_done(tmp_path):
 
 
 def test_names_with_quotes(tmp_path):
-    p = twb(tmp_path / "w.twb")
+    p = tmp_path / "w.twb"
+    p.write_text(TWB.format(sheet="S").replace("</workbook>", "<windows/></workbook>"))
+    p = str(p)
     for name in ("Bob's", 'say "hi"'):
         assert run(s.tableau_create_dashboard(s.CreateDashboardInput(filepath=p, dashboard_name=name))).startswith("✅")
         assert run(s.tableau_build_layout_tree(s.BuildLayoutTreeInput(
